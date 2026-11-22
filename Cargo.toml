@@ -1,0 +1,11 @@
+[package]
+name = "opentdf-rust-sdk"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Independent Rust SDK for the Trusted Data Format, currently at the project scaffold stage"
+license = "Apache-2.0"
+readme = "README.md"
+
+[dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
