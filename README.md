@@ -3,8 +3,9 @@
 Rust library for the Trusted Data Format (TDF), a format for packaging
 encrypted data with its access policy.
 
-Reads and writes two ZIP profiles, with one RSA KAS, one policy attribute,
-and an effective payload ceiling of 2 TiB under the current segment limits.
+Reads and writes two ZIP profiles with a single RSA KAS grant, policy
+attributes, and optional encrypted metadata. The effective payload ceiling
+is 2 TiB under the current segment limits.
 Supply a bearer token for the configured KAS.
 Use regular input files and keep them unchanged while the SDK reads them.
 The SDK processes the payload in segments from 2 MiB to 64 MiB, uses ZIP64 for
@@ -33,6 +34,11 @@ by OpenTDF Java 0.19.1. To write the profile that uses `manifest.json`,
 `create_tdf_with_profile(input, output, &kas, attribute_fqn, TdfProfile::Spec)`.
 Use `open_tdf(input, output, &kas)` to detect the profile and decrypt.
 
+For multiple attributes or encrypted UTF-8 metadata, call
+`create_tdf_with_options(input, output, &kas, options)` with
+`TdfOptions { attributes, metadata, profile }`.
+`open_tdf_with_metadata(input, output, &kas)` also returns the metadata.
+
 For a KAS that serves archives issued under another trusted origin, use
 `KasConfig::new(kas_endpoint, access_token)?.with_manifest_origin(archive_origin)?`.
 The service at `kas_endpoint` must hold the appropriate KAS key and enforce
@@ -50,8 +56,8 @@ make check
 
 `make check` checks formatting, runs Clippy and the unit, integration, and
 doc tests, builds the library, and runs the example. Use `cargo test --locked`
-to run just the tests. See the [testing guide](docs/testing.md) for fixtures and
-planned conformance coverage.
+to run just the tests. See the [testing guide](docs/testing.md) and
+[capability matrix](docs/capabilities.md).
 
 ## Build the crate package
 

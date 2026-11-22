@@ -4,7 +4,10 @@ mod kas;
 mod tdf;
 
 pub use kas::KasConfig;
-pub use tdf::{TdfProfile, create_tdf, create_tdf_with_profile, open_tdf};
+pub use tdf::{
+    TdfOptions, TdfProfile, create_tdf, create_tdf_with_options, create_tdf_with_profile, open_tdf,
+    open_tdf_with_metadata,
+};
 
 use thiserror::Error;
 

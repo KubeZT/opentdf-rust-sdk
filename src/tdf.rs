@@ -10,6 +10,7 @@ use openssl::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
@@ -60,6 +61,17 @@ impl TdfProfile {
     }
 }
 
+/// Policy, encrypted metadata, and ZIP profile for a new TDF.
+#[derive(Clone, Copy)]
+pub struct TdfOptions<'a> {
+    /// One or more distinct HTTPS attribute value FQNs.
+    pub attributes: &'a [&'a str],
+    /// Optional UTF-8 text. Empty text is omitted.
+    pub metadata: Option<&'a str>,
+    /// The ZIP TDF profile to write.
+    pub profile: TdfProfile,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Manifest {
@@ -99,6 +111,13 @@ struct KeyAccess {
     #[serde(default)]
     sid: String,
     schema_version: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EncryptedMetadata {
+    ciphertext: String,
+    iv: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -172,7 +191,7 @@ struct Policy {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PolicyBody {
-    data_attributes: [Attribute; 1],
+    data_attributes: Vec<Attribute>,
     dissem: [String; 0],
 }
 
@@ -216,11 +235,43 @@ pub fn create_tdf_with_profile(
     attribute: &str,
     profile: TdfProfile,
 ) -> Result<(), Error> {
-    if !valid_attribute(attribute) {
+    create_tdf_with_options(
+        input,
+        output,
+        kas,
+        TdfOptions {
+            attributes: &[attribute],
+            metadata: None,
+            profile,
+        },
+    )
+}
+
+/// Encrypts a regular file of up to 2 TiB under one KAS grant with the given policy.
+/// The destination must not exist.
+pub fn create_tdf_with_options(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    kas: &KasConfig,
+    options: TdfOptions<'_>,
+) -> Result<(), Error> {
+    let TdfOptions {
+        attributes,
+        metadata,
+        profile,
+    } = options;
+    if !valid_attributes(attributes.iter().copied()) {
         return Err(Error::Configuration(
-            "expected an HTTPS attribute value FQN",
+            "expected distinct HTTPS attribute value FQNs",
         ));
     }
+    attributes
+        .iter()
+        .try_fold(MAX_MANIFEST, |remaining, attribute| {
+            remaining.checked_sub(attribute.len() as u64)
+        })
+        .filter(|remaining| metadata.is_none_or(|text| text.len() as u64 <= *remaining))
+        .ok_or(Error::Limit("manifest size"))?;
     let mut input = open_input(input.as_ref())?;
     let input_len = regular_input_len(&input)?;
     if input_len > MAX_PLAINTEXT {
@@ -231,21 +282,28 @@ pub fn create_tdf_with_profile(
     let policy = Policy {
         uuid: Uuid::new_v4().to_string(),
         body: PolicyBody {
-            data_attributes: [Attribute {
-                attribute: attribute.into(),
-                is_default: false,
-                display_name: String::new(),
-                pub_key: String::new(),
-                kas_url: String::new(),
-            }],
+            data_attributes: attributes
+                .iter()
+                .map(|attribute| Attribute {
+                    attribute: (*attribute).into(),
+                    is_default: false,
+                    display_name: String::new(),
+                    pub_key: String::new(),
+                    kas_url: String::new(),
+                })
+                .collect(),
             dissem: [],
         },
     };
     let policy =
         STANDARD.encode(serde_json::to_vec(&policy).map_err(|_| Error::Invalid("policy"))?);
-    let (kid, public_key) = kas.public_key()?;
     let mut dek = Zeroizing::new([0_u8; 32]);
     rand_bytes(dek.as_mut())?;
+    let encrypted_metadata = encrypt_metadata(metadata, &dek)?;
+    if (policy.len() + encrypted_metadata.len()) as u64 > MAX_MANIFEST {
+        return Err(Error::Limit("manifest size"));
+    }
+    let (kid, public_key) = kas.public_key()?;
     let access = KeyAccess {
         r#type: "wrapped".into(),
         protocol: "kas".into(),
@@ -254,7 +312,7 @@ pub fn create_tdf_with_profile(
         sid: String::new(),
         schema_version: "1.0".into(),
         wrapped_key: wrap_key(&public_key, &dek)?,
-        encrypted_metadata: String::new(),
+        encrypted_metadata,
         policy_binding: PolicyBinding {
             alg: "HS256".into(),
             hash: policy_hash(profile, &dek, &policy)?,
@@ -280,6 +338,16 @@ pub fn open_tdf(
     output: impl AsRef<Path>,
     kas: &KasConfig,
 ) -> Result<(), Error> {
+    open_tdf_with_metadata(input, output, kas).map(|_| ())
+}
+
+/// Decrypts a ZIP TDF and returns its authenticated metadata, if present.
+/// The plaintext is published only after successful authentication. The destination must not exist.
+pub fn open_tdf_with_metadata(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    kas: &KasConfig,
+) -> Result<Option<String>, Error> {
     open_tdf_with_rewrap(
         input.as_ref(),
         output.as_ref(),
@@ -293,7 +361,7 @@ fn open_tdf_with_rewrap(
     output: &Path,
     manifest_origin: &str,
     rewrap: impl FnOnce(&str, &KeyAccess) -> Result<Zeroizing<[u8; 32]>, Error>,
-) -> Result<(), Error> {
+) -> Result<Option<String>, Error> {
     let mut archive = open_archive(open_input(input)?)?;
     let (profile, manifest, expected_size) = read_manifest(&mut archive)?;
     let enc = manifest.encryption_information;
@@ -309,6 +377,7 @@ fn open_tdf_with_rewrap(
     }
     ensure_new_output(output)?;
 
+    let encrypted_metadata = decode_metadata(&access.encrypted_metadata)?;
     let dek = rewrap(&enc.policy, &access)?;
     let expected = policy_hash(profile, &dek, &enc.policy)?;
     if access.policy_binding.hash.len() != expected.len()
@@ -316,6 +385,12 @@ fn open_tdf_with_rewrap(
     {
         return Err(Error::Invalid("policy binding mismatch"));
     }
+    let metadata_iv = encrypted_metadata.as_deref().map(|data| &data[..IV_SIZE]);
+    let metadata = encrypted_metadata
+        .as_deref()
+        .map(|encrypted| decrypt_metadata(encrypted, &dek))
+        .transpose()?
+        .filter(|text| !text.is_empty());
 
     let mut temporary = temporary_output(output)?;
     decrypt_payload(
@@ -323,8 +398,10 @@ fn open_tdf_with_rewrap(
         temporary.as_file_mut(),
         &dek,
         &enc.integrity_information,
+        metadata_iv,
     )?;
-    publish(temporary, output)
+    publish(temporary, output)?;
+    Ok(metadata)
 }
 
 fn write_archive(
@@ -633,7 +710,6 @@ fn read_manifest(archive: &mut ZipArchive<File>) -> Result<(TdfProfile, Manifest
         || access.protocol != "kas"
         || access.schema_version != "1.0"
         || access.policy_binding.alg != "HS256"
-        || !access.encrypted_metadata.is_empty()
         || !access.sid.is_empty()
         || access.kid.is_empty()
     {
@@ -658,15 +734,21 @@ fn read_manifest(archive: &mut ZipArchive<File>) -> Result<(TdfProfile, Manifest
         .map_err(|_| Error::Invalid("policy encoding"))?;
     let policy: Policy =
         serde_json::from_slice(&policy_bytes).map_err(|_| Error::Invalid("policy JSON"))?;
-    let attribute = &policy.body.data_attributes[0];
+    let attributes = &policy.body.data_attributes;
     if Uuid::parse_str(&policy.uuid).is_err()
-        || attribute.is_default
-        || !attribute.display_name.is_empty()
-        || !attribute.pub_key.is_empty()
-        || !attribute.kas_url.is_empty()
-        || !valid_attribute(&attribute.attribute)
+        || !valid_attributes(
+            attributes
+                .iter()
+                .map(|attribute| attribute.attribute.as_str()),
+        )
+        || attributes.iter().any(|attribute| {
+            attribute.is_default
+                || !attribute.display_name.is_empty()
+                || !attribute.pub_key.is_empty()
+                || !attribute.kas_url.is_empty()
+        })
     {
-        return Err(Error::Invalid("policy must have one attribute"));
+        return Err(Error::Invalid("invalid policy attributes"));
     }
     if info.segment_size_default == 0
         || info.segment_size_default > MAX_SEGMENT_SIZE
@@ -700,11 +782,72 @@ fn read_manifest(archive: &mut ZipArchive<File>) -> Result<(TdfProfile, Manifest
     Ok((profile, manifest, expected_size))
 }
 
+fn encrypt_metadata(metadata: Option<&str>, dek: &[u8; 32]) -> Result<String, Error> {
+    let Some(metadata) = metadata.filter(|text| !text.is_empty()) else {
+        return Ok(String::new());
+    };
+    let mut iv = [0; IV_SIZE];
+    rand_bytes(&mut iv)?;
+    // Payload IVs start with four zero bytes.
+    iv[0] |= 0x80;
+    let mut tag = [0; TAG_SIZE];
+    let encrypted = encrypt_aead(
+        Cipher::aes_256_gcm(),
+        dek,
+        Some(&iv),
+        &[],
+        metadata.as_bytes(),
+        &mut tag,
+    )?;
+    let mut ciphertext = Vec::with_capacity(encrypted.len() + OVERHEAD);
+    ciphertext.extend_from_slice(&iv);
+    ciphertext.extend_from_slice(&encrypted);
+    ciphertext.extend_from_slice(&tag);
+    let envelope = EncryptedMetadata {
+        ciphertext: STANDARD.encode(ciphertext),
+        iv: STANDARD.encode(iv),
+    };
+    let json = serde_json::to_vec(&envelope).map_err(|_| Error::Invalid("metadata JSON"))?;
+    Ok(STANDARD.encode(json))
+}
+
+fn decode_metadata(value: &str) -> Result<Option<Vec<u8>>, Error> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let json = STANDARD
+        .decode(value)
+        .map_err(|_| Error::Invalid("metadata encoding"))?;
+    let envelope: EncryptedMetadata =
+        serde_json::from_slice(&json).map_err(|_| Error::Invalid("metadata JSON"))?;
+    let ciphertext = STANDARD
+        .decode(envelope.ciphertext)
+        .map_err(|_| Error::Invalid("metadata ciphertext"))?;
+    let iv = decode_fixed(&envelope.iv, IV_SIZE)?;
+    if ciphertext.len() < OVERHEAD || ciphertext[..IV_SIZE] != iv {
+        return Err(Error::Invalid("invalid metadata IV or ciphertext length"));
+    }
+    Ok(Some(ciphertext))
+}
+
+fn decrypt_metadata(encrypted: &[u8], dek: &[u8; 32]) -> Result<String, Error> {
+    let (iv, encrypted) = encrypted.split_at(IV_SIZE);
+    let (ciphertext, tag) = encrypted.split_at(encrypted.len() - TAG_SIZE);
+    let plaintext = Zeroizing::new(
+        decrypt_aead(Cipher::aes_256_gcm(), dek, Some(iv), &[], ciphertext, tag)
+            .map_err(|_| Error::Invalid("metadata authentication failed"))?,
+    );
+    std::str::from_utf8(&plaintext)
+        .map(str::to_owned)
+        .map_err(|_| Error::Invalid("metadata is not UTF-8"))
+}
+
 fn decrypt_payload(
     mut payload: impl Read,
     output: &mut impl Write,
     dek: &[u8; 32],
     info: &IntegrityInformation,
+    metadata_iv: Option<&[u8]>,
 ) -> Result<(), Error> {
     let tags = info
         .segments
@@ -724,6 +867,10 @@ fn decrypt_payload(
         let data = &mut segment_data[..size];
         payload.read_exact(data)?;
         let (iv, encrypted) = data.split_at(IV_SIZE);
+        // Both fields use the same key, so a payload segment must never double as metadata.
+        if metadata_iv == Some(iv) {
+            return Err(Error::Invalid("metadata IV matches a payload IV"));
+        }
         let (ciphertext, stored_tag) = encrypted.split_at(encrypted.len() - TAG_SIZE);
         if !memcmp::eq(tag, stored_tag) {
             return Err(Error::Invalid("segment hash mismatch"));
@@ -743,6 +890,12 @@ fn require_eof(input: &mut impl Read, extra_bytes: &'static str) -> Result<(), E
         Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(()),
         Err(error) => Err(error.into()),
     }
+}
+
+fn valid_attributes<'a>(mut attributes: impl Iterator<Item = &'a str>) -> bool {
+    let mut unique = HashSet::new();
+    attributes.all(|attribute| valid_attribute(attribute) && unique.insert(attribute))
+        && !unique.is_empty()
 }
 
 fn valid_attribute(attribute: &str) -> bool {
@@ -841,6 +994,7 @@ mod tests {
     use super::*;
 
     const ATTRIBUTE: &str = "https://example.com/attr/scope/value/dev";
+    const SECOND_ATTRIBUTE: &str = "https://example.com/attr/environment/value/prod";
     const KAS: &str = "https://kas.example.com";
     const KEY: &[u8; 32] = &[7; 32];
 
@@ -870,7 +1024,7 @@ mod tests {
             serde_json::to_vec(&Policy {
                 uuid: "8d52d537-5b70-4032-ae52-6db928c01fd9".into(),
                 body: PolicyBody {
-                    data_attributes: [Attribute {
+                    data_attributes: vec![Attribute {
                         attribute: ATTRIBUTE.into(),
                         is_default: false,
                         display_name: String::new(),
@@ -912,7 +1066,7 @@ mod tests {
         );
         let member = archive_entry(&mut archive, PAYLOAD, MAX_PAYLOAD).unwrap();
         let mut opened = Vec::new();
-        decrypt_payload(member, &mut opened, KEY, &integrity).unwrap();
+        decrypt_payload(member, &mut opened, KEY, &integrity, None).unwrap();
         assert_eq!(opened, plaintext);
     }
 
@@ -1028,7 +1182,7 @@ mod tests {
 
     fn rewrite_spec_fixture(
         payload_name: &str,
-        edit_manifest: impl FnOnce(&mut serde_json::Value),
+        edit_manifest: impl FnOnce(&mut serde_json::Value, &[u8]),
     ) -> NamedTempFile {
         let source = test_profile_archive(b"payload", TdfProfile::Spec);
         let mut source = open_archive(source.reopen().unwrap()).unwrap();
@@ -1036,16 +1190,17 @@ mod tests {
             archive_entry(&mut source, SPEC_MANIFEST, MAX_MANIFEST).unwrap(),
         )
         .unwrap();
-        edit_manifest(&mut manifest);
+        let mut payload = Vec::new();
+        archive_entry(&mut source, PAYLOAD, MAX_PAYLOAD)
+            .unwrap()
+            .read_to_end(&mut payload)
+            .unwrap();
+        edit_manifest(&mut manifest, &payload);
         let mut output = NamedTempFile::new().unwrap();
         let mut zip = ZipWriter::new(output.as_file_mut());
         zip.start_file(payload_name, SimpleFileOptions::default())
             .unwrap();
-        std::io::copy(
-            &mut archive_entry(&mut source, PAYLOAD, MAX_PAYLOAD).unwrap(),
-            &mut zip,
-        )
-        .unwrap();
+        zip.write_all(&payload).unwrap();
         zip.start_file(SPEC_MANIFEST, SimpleFileOptions::default())
             .unwrap();
         serde_json::to_writer(&mut zip, &manifest).unwrap();
@@ -1055,7 +1210,7 @@ mod tests {
 
     #[test]
     fn reads_the_spec_payload_reference() {
-        let fixture = rewrite_spec_fixture("encrypted.bin", |manifest| {
+        let fixture = rewrite_spec_fixture("encrypted.bin", |manifest, _| {
             manifest["payload"]["url"] = "encrypted.bin".into();
         });
         let mut archive = open_archive(fixture.reopen().unwrap()).unwrap();
@@ -1068,16 +1223,188 @@ mod tests {
             &mut opened,
             KEY,
             &manifest.encryption_information.integrity_information,
+            None,
         )
         .unwrap();
         assert_eq!(opened, b"payload");
     }
 
     #[test]
+    fn rejects_invalid_creation_attributes_before_opening_input() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("missing");
+        let output = directory.path().join("output");
+        let kas = KasConfig::new(KAS, "token").unwrap();
+        for attributes in [
+            &[][..],
+            &[ATTRIBUTE, ATTRIBUTE],
+            &[ATTRIBUTE, "http://example.com/attr/scope/value/dev"],
+        ] {
+            let options = TdfOptions {
+                attributes,
+                metadata: None,
+                profile: TdfProfile::Spec,
+            };
+            assert!(matches!(
+                create_tdf_with_options(&input, &output, &kas, options),
+                Err(Error::Configuration(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn opens_multiple_policy_attributes_and_utf8_metadata() {
+        let text = "release 東京 🦀";
+        let metadata = encrypt_metadata(Some(text), KEY).unwrap();
+        let ciphertext = decode_metadata(&metadata).unwrap().unwrap();
+        assert_ne!(ciphertext[0] & 0x80, 0);
+        let fixture = rewrite_spec_fixture(PAYLOAD, |manifest, _| {
+            let enc = &mut manifest["encryptionInformation"];
+            let bytes = STANDARD.decode(enc["policy"].as_str().unwrap()).unwrap();
+            let mut policy: Policy = serde_json::from_slice(&bytes).unwrap();
+            policy.body.data_attributes.push(Attribute {
+                attribute: SECOND_ATTRIBUTE.into(),
+                is_default: false,
+                display_name: String::new(),
+                pub_key: String::new(),
+                kas_url: String::new(),
+            });
+            let policy = STANDARD.encode(serde_json::to_vec(&policy).unwrap());
+            let access = &mut enc["keyAccess"][0];
+            access["encryptedMetadata"] = metadata.into();
+            access["policyBinding"]["hash"] =
+                policy_hash(TdfProfile::Spec, KEY, &policy).unwrap().into();
+            enc["policy"] = policy.into();
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("output");
+        let opened = open_tdf_with_rewrap(fixture.path(), &output, KAS, |_, _| {
+            Ok(Zeroizing::new(*KEY))
+        })
+        .unwrap();
+        assert_eq!(opened.as_deref(), Some(text));
+        assert_eq!(std::fs::read(output).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn rejects_empty_and_repeated_manifest_attributes_before_rewrap() {
+        for empty in [true, false] {
+            let fixture = rewrite_spec_fixture(PAYLOAD, |manifest, _| {
+                let policy_field = &mut manifest["encryptionInformation"]["policy"];
+                let bytes = STANDARD.decode(policy_field.as_str().unwrap()).unwrap();
+                let mut policy: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let attributes = policy["body"]["dataAttributes"].as_array_mut().unwrap();
+                if empty {
+                    attributes.clear();
+                } else {
+                    attributes.push(attributes[0].clone());
+                }
+                *policy_field = STANDARD.encode(serde_json::to_vec(&policy).unwrap()).into();
+            });
+            let directory = tempfile::tempdir().unwrap();
+            let output = directory.path().join("output");
+            assert!(matches!(
+                open_tdf_with_rewrap(fixture.path(), &output, KAS, |_, _| {
+                    panic!("rewrap attempted with invalid policy attributes")
+                }),
+                Err(Error::Invalid("invalid policy attributes"))
+            ));
+            assert!(!output.exists());
+        }
+    }
+
+    #[test]
+    fn rejects_tampered_metadata_without_creating_output() {
+        let field = encrypt_metadata(Some("protected"), KEY).unwrap();
+        let json = STANDARD.decode(field).unwrap();
+        let mut envelope: EncryptedMetadata = serde_json::from_slice(&json).unwrap();
+        let mut ciphertext = STANDARD.decode(&envelope.ciphertext).unwrap();
+        *ciphertext.last_mut().unwrap() ^= 1;
+        envelope.ciphertext = STANDARD.encode(ciphertext);
+        let fixture = rewrite_spec_fixture(PAYLOAD, |manifest, _| {
+            manifest["encryptionInformation"]["keyAccess"][0]["encryptedMetadata"] = STANDARD
+                .encode(serde_json::to_vec(&envelope).unwrap())
+                .into();
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("output");
+        assert!(matches!(
+            open_tdf_with_rewrap(fixture.path(), &output, KAS, |_, _| Ok(Zeroizing::new(
+                *KEY
+            ))),
+            Err(Error::Invalid("metadata authentication failed"))
+        ));
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn rejects_metadata_using_a_payload_nonce() {
+        let fixture = rewrite_spec_fixture(PAYLOAD, |manifest, payload| {
+            let envelope = EncryptedMetadata {
+                ciphertext: STANDARD.encode(payload),
+                iv: STANDARD.encode(&payload[..IV_SIZE]),
+            };
+            manifest["encryptionInformation"]["keyAccess"][0]["encryptedMetadata"] = STANDARD
+                .encode(serde_json::to_vec(&envelope).unwrap())
+                .into();
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("output");
+        assert!(matches!(
+            open_tdf_with_rewrap(fixture.path(), &output, KAS, |_, _| Ok(Zeroizing::new(
+                *KEY
+            ))),
+            Err(Error::Invalid("metadata IV matches a payload IV"))
+        ));
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn rejects_inconsistent_metadata_iv() {
+        let field = encrypt_metadata(Some("protected"), KEY).unwrap();
+        let json = STANDARD.decode(field).unwrap();
+        let mut envelope: EncryptedMetadata = serde_json::from_slice(&json).unwrap();
+        envelope.iv = STANDARD.encode([0; IV_SIZE]);
+        let encoded = STANDARD.encode(serde_json::to_vec(&envelope).unwrap());
+        assert!(matches!(
+            decode_metadata(&encoded),
+            Err(Error::Invalid("invalid metadata IV or ciphertext length"))
+        ));
+    }
+
+    #[test]
+    fn omits_empty_metadata() {
+        for metadata in [None, Some("")] {
+            let field = encrypt_metadata(metadata, KEY).unwrap();
+            assert_eq!(decode_metadata(&field).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn rejects_metadata_that_would_exceed_the_manifest_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("input");
+        let output = directory.path().join("output");
+        std::fs::write(&input, b"payload").unwrap();
+        let kas = KasConfig::new("http://127.0.0.1:1", "token").unwrap();
+        let text = "x".repeat(3 * MIB);
+        let options = TdfOptions {
+            attributes: &[ATTRIBUTE],
+            metadata: Some(&text),
+            profile: TdfProfile::Spec,
+        };
+        assert!(matches!(
+            create_tdf_with_options(input, &output, &kas, options),
+            Err(Error::Limit("manifest size"))
+        ));
+        assert!(!output.exists());
+    }
+
+    #[test]
     fn manifest_total_uses_the_full_plaintext_limit() {
         let segment_count = (MAX_PLAINTEXT / MAX_SEGMENT_SIZE as u64) as usize;
         for extra_byte in [false, true] {
-            let fixture = rewrite_spec_fixture(PAYLOAD, |manifest| {
+            let fixture = rewrite_spec_fixture(PAYLOAD, |manifest, _| {
                 let info = &mut manifest["encryptionInformation"]["integrityInformation"];
                 let mut segment = info["segments"][0].clone();
                 segment["segmentSize"] = MAX_SEGMENT_SIZE.into();
@@ -1133,7 +1460,7 @@ mod tests {
     #[test]
     fn rejects_a_spec_archive_with_a_legacy_version_field() {
         for legacy_version in [PROFILE_VERSION.into(), serde_json::Value::Null] {
-            let fixture = rewrite_spec_fixture(PAYLOAD, |manifest| {
+            let fixture = rewrite_spec_fixture(PAYLOAD, |manifest, _| {
                 manifest["schemaVersion"] = legacy_version;
             });
             let mut archive = open_archive(fixture.reopen().unwrap()).unwrap();
@@ -1146,7 +1473,7 @@ mod tests {
 
     #[test]
     fn rejects_a_spec_archive_with_an_unsafe_payload_reference() {
-        let fixture = rewrite_spec_fixture("../payload.bin", |manifest| {
+        let fixture = rewrite_spec_fixture("../payload.bin", |manifest, _| {
             manifest["payload"]["url"] = "../payload.bin".into();
         });
         let mut archive = open_archive(fixture.reopen().unwrap()).unwrap();
@@ -1193,12 +1520,12 @@ mod tests {
             .unwrap();
         let mut output = Vec::new();
         assert!(matches!(
-            decrypt_payload(&ciphertext[..], &mut output, &[8; 32], &integrity),
+            decrypt_payload(&ciphertext[..], &mut output, &[8; 32], &integrity, None),
             Err(Error::Invalid("root signature mismatch"))
         ));
         ciphertext[IV_SIZE] ^= 1;
         assert!(matches!(
-            decrypt_payload(&ciphertext[..], &mut output, KEY, &integrity),
+            decrypt_payload(&ciphertext[..], &mut output, KEY, &integrity, None),
             Err(Error::Invalid("segment authentication failed"))
         ));
         assert!(output.is_empty());
