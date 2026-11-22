@@ -4,8 +4,12 @@ Rust library for the Trusted Data Format (TDF), a format for packaging
 encrypted data with its access policy.
 
 Reads and writes two ZIP profiles, with one RSA KAS, one policy attribute,
-and payloads up to 64 MiB. Supply a bearer token for the configured KAS.
-The input and output are files, and the destination must be new.
+and an effective payload ceiling of 2 TiB under the current segment limits.
+Supply a bearer token for the configured KAS.
+Use regular input files and keep them unchanged while the SDK reads them.
+The SDK processes the payload in segments from 2 MiB to 64 MiB, uses ZIP64 for
+large archives, and publishes the completed output without replacing an
+existing destination.
 
 ## Use it in a local crate
 

@@ -10,29 +10,37 @@ use openssl::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::File,
+    fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
 };
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 use zeroize::Zeroizing;
-use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
+use zip::{
+    CompressionMethod, ZipArchive, ZipWriter,
+    read::{ArchiveOffset, Config},
+    write::SimpleFileOptions,
+};
 
 const JAVA_MANIFEST: &str = "0.manifest.json";
 const SPEC_MANIFEST: &str = "manifest.json";
 const PAYLOAD: &str = "0.payload";
 const PROFILE_VERSION: &str = "4.3.0";
-const SEGMENT_SIZE: usize = 2 * 1024 * 1024;
-const MAX_SEGMENT_SIZE: usize = 2 * SEGMENT_SIZE;
-const MAX_PLAINTEXT: usize = 64 * 1024 * 1024;
-const MAX_MANIFEST: usize = 4 * 1024 * 1024;
-const MAX_SEGMENTS: usize = 1024;
+const MIB: usize = 1024 * 1024;
+const SEGMENT_SIZE: usize = 2 * MIB;
+const MAX_SEGMENT_SIZE: usize = 64 * MIB;
+const MAX_DATA_SEGMENTS: usize = 32768;
+const MAX_SEGMENTS: usize = MAX_DATA_SEGMENTS + 1;
+const MAX_PLAINTEXT: u64 = MAX_SEGMENT_SIZE as u64 * MAX_DATA_SEGMENTS as u64;
+const MAX_MANIFEST: u64 = 4 * MIB as u64;
 const IV_SIZE: usize = 12;
 const TAG_SIZE: usize = 16;
 const OVERHEAD: usize = IV_SIZE + TAG_SIZE;
-const MAX_PAYLOAD: usize = MAX_PLAINTEXT + MAX_SEGMENTS * OVERHEAD;
-const MAX_ARCHIVE: u64 = (MAX_PAYLOAD + MAX_MANIFEST + 64 * 1024) as u64;
+const MAX_PAYLOAD: u64 = MAX_PLAINTEXT + MAX_SEGMENTS as u64 * OVERHEAD as u64;
+const ZIP_OVERHEAD_LIMIT: u64 = 64 * 1024;
+const MAX_ARCHIVE: u64 = MAX_PAYLOAD + MAX_MANIFEST + ZIP_OVERHEAD_LIMIT;
+const ZIP32_LIMIT: u64 = u32::MAX as u64;
 
 /// The format profile used to write a ZIP TDF.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -189,7 +197,7 @@ fn present_string<'de, D: serde::Deserializer<'de>>(
 }
 
 /// Encrypts a file for one attribute and writes a Java-compatible ZIP TDF.
-/// The destination must not exist. Supports plaintext up to 64 MiB.
+/// The input must be a regular file of up to 2 TiB. The destination must not exist.
 pub fn create_tdf(
     input: impl AsRef<Path>,
     output: impl AsRef<Path>,
@@ -200,7 +208,7 @@ pub fn create_tdf(
 }
 
 /// Encrypts a file for one attribute and writes a ZIP TDF in the selected profile.
-/// The destination must not exist. Supports plaintext up to 64 MiB.
+/// The input must be a regular file of up to 2 TiB. The destination must not exist.
 pub fn create_tdf_with_profile(
     input: impl AsRef<Path>,
     output: impl AsRef<Path>,
@@ -213,10 +221,13 @@ pub fn create_tdf_with_profile(
             "expected an HTTPS attribute value FQN",
         ));
     }
-    let mut input = File::open(input)?;
-    if input.metadata()?.len() > MAX_PLAINTEXT as u64 {
+    let mut input = open_input(input.as_ref())?;
+    let input_len = regular_input_len(&input)?;
+    if input_len > MAX_PLAINTEXT {
         return Err(Error::Limit("plaintext size"));
     }
+    let output = output.as_ref();
+    ensure_new_output(output)?;
     let policy = Policy {
         uuid: Uuid::new_v4().to_string(),
         body: PolicyBody {
@@ -249,10 +260,10 @@ pub fn create_tdf_with_profile(
             hash: policy_hash(profile, &dek, &policy)?,
         },
     };
-    let output = output.as_ref();
     let mut temporary = temporary_output(output)?;
     write_archive(
         &mut input,
+        input_len,
         temporary.as_file_mut(),
         &dek,
         policy,
@@ -283,7 +294,7 @@ fn open_tdf_with_rewrap(
     manifest_origin: &str,
     rewrap: impl FnOnce(&str, &KeyAccess) -> Result<Zeroizing<[u8; 32]>, Error>,
 ) -> Result<(), Error> {
-    let mut archive = open_archive(File::open(input)?)?;
+    let mut archive = open_archive(open_input(input)?)?;
     let (profile, manifest, expected_size) = read_manifest(&mut archive)?;
     let enc = manifest.encryption_information;
     let [access] = enc.key_access;
@@ -293,9 +304,10 @@ fn open_tdf_with_rewrap(
         ));
     }
     let payload = archive_entry(&mut archive, &manifest.payload.url, MAX_PAYLOAD)?;
-    if payload.size() != expected_size as u64 {
+    if payload.size() != expected_size {
         return Err(Error::Invalid("payload length mismatch"));
     }
+    ensure_new_output(output)?;
 
     let dek = rewrap(&enc.policy, &access)?;
     let expected = policy_hash(profile, &dek, &enc.policy)?;
@@ -317,6 +329,7 @@ fn open_tdf_with_rewrap(
 
 fn write_archive(
     input: &mut impl Read,
+    input_len: u64,
     output: &mut File,
     dek: &[u8; 32],
     policy: String,
@@ -325,39 +338,35 @@ fn write_archive(
 ) -> Result<(), Error> {
     let mut zip = ZipWriter::new(output);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-    zip.start_file(PAYLOAD, options).map_err(zip_error)?;
+    let default_segment_size = writer_segment_size(input_len);
+    let segment_count = writer_segment_count(input_len, default_segment_size, profile);
+    let payload_len = input_len + segment_count * OVERHEAD as u64;
+    // Reserve ZIP64 directory fields near the ZIP32 offset sentinel, including equality.
+    if payload_len + MAX_MANIFEST + ZIP_OVERHEAD_LIMIT >= ZIP32_LIMIT {
+        zip.set_raw_zip64_extensible_data_sector(Box::new([]));
+    }
+    zip.start_file(PAYLOAD, options.large_file(payload_len >= ZIP32_LIMIT))
+        .map_err(zip_error)?;
 
-    let mut plaintext = Zeroizing::new(vec![0; SEGMENT_SIZE]);
+    let mut plaintext = Zeroizing::new(vec![0; default_segment_size]);
     let mut segments = Vec::new();
     let mut aggregate = Vec::new();
-    let mut total = 0;
-    loop {
-        let mut segment_size = 0;
-        while segment_size < plaintext.len() {
-            match input.read(&mut plaintext[segment_size..]) {
-                Ok(0) => break,
-                Ok(n) => segment_size += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e.into()),
-            }
-        }
-        if profile == TdfProfile::Spec && segment_size == 0 && !segments.is_empty() {
-            break;
-        }
-        total += segment_size;
-        if total > MAX_PLAINTEXT {
-            return Err(Error::Limit("plaintext size"));
-        }
+    let mut remaining = input_len;
+    for index in 1..=segment_count {
+        let segment_size = remaining.min(default_segment_size as u64) as usize;
+        let segment = &mut plaintext[..segment_size];
+        input.read_exact(segment)?;
+        remaining -= segment_size as u64;
         // Each envelope uses a fresh DEK. Match Java's per-key invocation sequence.
         let mut iv = [0; IV_SIZE];
-        iv[4..].copy_from_slice(&(segments.len() as u64 + 1).to_be_bytes());
+        iv[4..].copy_from_slice(&index.to_be_bytes());
         let mut tag = [0; TAG_SIZE];
         let ciphertext = encrypt_aead(
             Cipher::aes_256_gcm(),
             dek,
             Some(&iv),
             &[],
-            &plaintext[..segment_size],
+            segment,
             &mut tag,
         )?;
         zip.write_all(&iv)?;
@@ -369,10 +378,8 @@ fn write_archive(
             segment_size: Some(segment_size),
             encrypted_segment_size: Some(segment_size + OVERHEAD),
         });
-        if segment_size < SEGMENT_SIZE {
-            break;
-        }
     }
+    require_eof(input, "plaintext grew during encryption")?;
     let manifest = Manifest {
         schema_version: (profile == TdfProfile::Java).then(|| PROFILE_VERSION.into()),
         encryption_information: EncryptionInformation {
@@ -389,8 +396,8 @@ fn write_archive(
                     sig: STANDARD.encode(hmac(dek, &aggregate)?),
                 },
                 segment_hash_alg: "GMAC".into(),
-                segment_size_default: SEGMENT_SIZE,
-                encrypted_segment_size_default: SEGMENT_SIZE + OVERHEAD,
+                segment_size_default: default_segment_size,
+                encrypted_segment_size_default: default_segment_size + OVERHEAD,
                 segments,
             },
             policy,
@@ -405,15 +412,51 @@ fn write_archive(
         },
         assertions: [],
     };
+    let manifest = serde_json::to_vec(&manifest).map_err(|_| Error::Invalid("manifest write"))?;
+    if manifest.len() as u64 > MAX_MANIFEST {
+        return Err(Error::Limit("manifest size"));
+    }
     zip.start_file(profile.manifest_name(), options)
         .map_err(zip_error)?;
-    serde_json::to_writer(&mut zip, &manifest).map_err(|_| Error::Invalid("manifest write"))?;
+    zip.write_all(&manifest)?;
     zip.finish().map_err(zip_error)?;
     Ok(())
 }
 
+fn writer_segment_size(input_len: u64) -> usize {
+    let mebibytes = input_len.div_ceil(MAX_DATA_SEGMENTS as u64 * MIB as u64);
+    SEGMENT_SIZE.max(mebibytes as usize * MIB)
+}
+
+fn writer_segment_count(input_len: u64, segment_size: usize, profile: TdfProfile) -> u64 {
+    match profile {
+        TdfProfile::Java => input_len / segment_size as u64 + 1,
+        TdfProfile::Spec => input_len.div_ceil(segment_size as u64).max(1),
+    }
+}
+
+fn open_input(path: &Path) -> Result<File, Error> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // A FIFO substituted for a regular path must not block before fstat.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    Ok(options.open(path)?)
+}
+
+fn regular_input_len(file: &File) -> Result<u64, Error> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(Error::Invalid("expected a regular input file"));
+    }
+    Ok(metadata.len())
+}
+
 fn open_archive(mut file: File) -> Result<ZipArchive<File>, Error> {
-    let len = file.metadata()?.len();
+    let len = regular_input_len(&file)?;
     if len > MAX_ARCHIVE {
         return Err(Error::Limit("archive size"));
     }
@@ -429,46 +472,34 @@ fn open_archive(mut file: File) -> Result<ZipArchive<File>, Error> {
             "expected a single-disk ZIP without comments",
         ));
     }
-    let (size, offset, footer_size) = match footer[8..20] {
-        [2, 0, 2, 0, ..] => (
-            u64::from(u32::from_le_bytes(
-                footer[12..16].try_into().expect("fixed footer"),
-            )),
-            u64::from(u32::from_le_bytes(
-                footer[16..20].try_into().expect("fixed footer"),
-            )),
-            22,
-        ),
-        [255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255] if len >= 98 => {
-            let mut zip64 = [0_u8; 76];
-            file.seek(SeekFrom::End(-98))?;
-            file.read_exact(&mut zip64)?;
-            if zip64[..12] != [0x50, 0x4b, 0x06, 0x06, 44, 0, 0, 0, 0, 0, 0, 0]
-                || zip64[16..40]
-                    != [
-                        0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0,
-                    ]
-                || zip64[56..64] != [0x50, 0x4b, 0x06, 0x07, 0, 0, 0, 0]
-                || zip64[64..72] != (len - 98).to_le_bytes()
-                || zip64[72..] != [1, 0, 0, 0]
-            {
-                return Err(Error::Invalid("invalid ZIP64 directory"));
-            }
-            (
-                u64::from_le_bytes(zip64[40..48].try_into().expect("fixed footer")),
-                u64::from_le_bytes(zip64[48..56].try_into().expect("fixed footer")),
-                98,
-            )
-        }
-        _ => return Err(Error::Invalid("expected a two-entry ZIP")),
+    let counts = [
+        u16::from_le_bytes([footer[8], footer[9]]),
+        u16::from_le_bytes([footer[10], footer[11]]),
+    ];
+    if counts.iter().any(|count| !matches!(*count, 2 | u16::MAX)) {
+        return Err(Error::Invalid("expected a two-entry ZIP"));
+    }
+    let size32 = u32::from_le_bytes(footer[12..16].try_into().expect("fixed footer"));
+    let offset32 = u32::from_le_bytes(footer[16..20].try_into().expect("fixed footer"));
+    let (size, offset, directory_end) = if counts == [2, 2]
+        && size32 != u32::MAX
+        && offset32 != u32::MAX
+        && u64::from(size32) + u64::from(offset32) == len - 22
+    {
+        (u64::from(size32), u64::from(offset32), len - 22)
+    } else {
+        read_zip64_directory(&mut file, len, size32, offset32)?
     };
-    if size > 4096 || offset.checked_add(size) != Some(len - footer_size) {
+    if size > 4096 || offset.checked_add(size) != Some(directory_end) {
         return Err(Error::Invalid("invalid ZIP directory"));
     }
     let mut local_headers = file.try_clone()?;
-    let mut archive = ZipArchive::new(file).map_err(zip_error)?;
+    let config = Config {
+        archive_offset: ArchiveOffset::Known(0),
+    };
+    let mut archive = ZipArchive::with_config(config, file).map_err(zip_error)?;
     if archive.len() != 2
-        || archive.offset() != 0
+        || archive.central_directory_start() != offset
         || archive.has_duplicate_names()
         || archive.has_overlapping_entries().map_err(zip_error)?
     {
@@ -479,6 +510,36 @@ fn open_archive(mut file: File) -> Result<ZipArchive<File>, Error> {
         validate_local_header(&mut local_headers, &entry)?;
     }
     Ok(archive)
+}
+
+fn read_zip64_directory(
+    file: &mut File,
+    len: u64,
+    size32: u32,
+    offset32: u32,
+) -> Result<(u64, u64, u64), Error> {
+    let directory_end = len
+        .checked_sub(98)
+        .ok_or(Error::Invalid("truncated ZIP64 footer"))?;
+    let mut zip64 = [0_u8; 76];
+    file.seek(SeekFrom::Start(directory_end))?;
+    file.read_exact(&mut zip64)?;
+    // Both extensible data and multi-disk archives are outside this profile.
+    let size = u64::from_le_bytes(zip64[40..48].try_into().expect("fixed footer"));
+    let offset = u64::from_le_bytes(zip64[48..56].try_into().expect("fixed footer"));
+    if zip64[..12] != [0x50, 0x4b, 0x06, 0x06, 44, 0, 0, 0, 0, 0, 0, 0]
+        || zip64[16..24] != [0; 8]
+        || zip64[24..32] != 2_u64.to_le_bytes()
+        || zip64[32..40] != 2_u64.to_le_bytes()
+        || zip64[56..64] != [0x50, 0x4b, 0x06, 0x07, 0, 0, 0, 0]
+        || zip64[64..72] != directory_end.to_le_bytes()
+        || zip64[72..] != [1, 0, 0, 0]
+        || (size32 != u32::MAX && u64::from(size32) != size)
+        || (offset32 != u32::MAX && u64::from(offset32) != offset)
+    {
+        return Err(Error::Invalid("invalid ZIP64 directory"));
+    }
+    Ok((size, offset, directory_end))
 }
 
 fn validate_local_header(
@@ -511,7 +572,7 @@ fn validate_local_header(
 fn archive_entry<'a>(
     archive: &'a mut ZipArchive<File>,
     name: &str,
-    limit: usize,
+    limit: u64,
 ) -> Result<zip::read::ZipFile<'a, File>, Error> {
     let entry = archive.by_name(name).map_err(zip_error)?;
     if !entry.is_file()
@@ -522,13 +583,13 @@ fn archive_entry<'a>(
     {
         return Err(Error::Invalid("invalid ZIP member"));
     }
-    if entry.size() > limit as u64 {
+    if entry.size() > limit {
         return Err(Error::Limit("ZIP member size"));
     }
     Ok(entry)
 }
 
-fn read_manifest(archive: &mut ZipArchive<File>) -> Result<(TdfProfile, Manifest, usize), Error> {
+fn read_manifest(archive: &mut ZipArchive<File>) -> Result<(TdfProfile, Manifest, u64), Error> {
     let profile = match (
         archive.index_for_name_raw(JAVA_MANIFEST.as_bytes()),
         archive.index_for_name_raw(SPEC_MANIFEST.as_bytes()),
@@ -617,7 +678,7 @@ fn read_manifest(archive: &mut ZipArchive<File>) -> Result<(TdfProfile, Manifest
     if info.segments.len() > MAX_SEGMENTS {
         return Err(Error::Limit("segment count"));
     }
-    let mut total = 0;
+    let mut total = 0_u64;
     for (index, segment) in info.segments.iter().enumerate() {
         let size = segment.segment_size.unwrap_or(info.segment_size_default);
         if size > info.segment_size_default
@@ -630,12 +691,12 @@ fn read_manifest(archive: &mut ZipArchive<File>) -> Result<(TdfProfile, Manifest
             return Err(Error::Invalid("invalid segment size"));
         }
         decode_fixed(&segment.hash, TAG_SIZE)?;
-        total += size;
+        total += size as u64;
         if total > MAX_PLAINTEXT {
             return Err(Error::Limit("plaintext size"));
         }
     }
-    let expected_size = total + info.segments.len() * OVERHEAD;
+    let expected_size = total + info.segments.len() as u64 * OVERHEAD as u64;
     Ok((profile, manifest, expected_size))
 }
 
@@ -673,10 +734,15 @@ fn decrypt_payload(
         );
         output.write_all(&plaintext)?;
     }
-    if payload.read(&mut [0])? != 0 {
-        return Err(Error::Invalid("trailing payload bytes"));
+    require_eof(&mut payload, "trailing payload bytes")
+}
+
+fn require_eof(input: &mut impl Read, extra_bytes: &'static str) -> Result<(), Error> {
+    match input.read_exact(&mut [0]) {
+        Ok(()) => Err(Error::Invalid(extra_bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(()),
+        Err(error) => Err(error.into()),
     }
-    Ok(())
 }
 
 fn valid_attribute(attribute: &str) -> bool {
@@ -713,6 +779,15 @@ fn temporary_output(output: &Path) -> Result<NamedTempFile, Error> {
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     Ok(NamedTempFile::new_in(dir)?)
+}
+
+fn ensure_new_output(output: &Path) -> Result<(), Error> {
+    use std::io::ErrorKind;
+    match std::fs::symlink_metadata(output) {
+        Ok(_) => Err(std::io::Error::from(ErrorKind::AlreadyExists).into()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn publish(output: NamedTempFile, destination: &Path) -> Result<(), Error> {
@@ -775,6 +850,22 @@ mod tests {
 
     fn test_profile_archive(plaintext: &[u8], profile: TdfProfile) -> NamedTempFile {
         let mut archive = NamedTempFile::new().unwrap();
+        write_test_archive(
+            &mut &*plaintext,
+            plaintext.len() as u64,
+            archive.as_file_mut(),
+            profile,
+        )
+        .unwrap();
+        archive
+    }
+
+    fn write_test_archive(
+        plaintext: &mut impl Read,
+        input_len: u64,
+        output: &mut File,
+        profile: TdfProfile,
+    ) -> Result<(), Error> {
         let policy = STANDARD.encode(
             serde_json::to_vec(&Policy {
                 uuid: "8d52d537-5b70-4032-ae52-6db928c01fd9".into(),
@@ -805,16 +896,7 @@ mod tests {
             sid: String::new(),
             schema_version: "1.0".into(),
         };
-        write_archive(
-            &mut &*plaintext,
-            archive.as_file_mut(),
-            KEY,
-            policy,
-            access,
-            profile,
-        )
-        .unwrap();
-        archive
+        write_archive(plaintext, input_len, output, KEY, policy, access, profile)
     }
 
     fn assert_round_trip(plaintext: &[u8], segment_count: usize, profile: TdfProfile) {
@@ -824,7 +906,10 @@ mod tests {
         assert_eq!(detected, profile);
         let integrity = manifest.encryption_information.integrity_information;
         assert_eq!(integrity.segments.len(), segment_count);
-        assert_eq!(expected_len, plaintext.len() + segment_count * OVERHEAD);
+        assert_eq!(
+            expected_len,
+            (plaintext.len() + segment_count * OVERHEAD) as u64
+        );
         let member = archive_entry(&mut archive, PAYLOAD, MAX_PAYLOAD).unwrap();
         let mut opened = Vec::new();
         decrypt_payload(member, &mut opened, KEY, &integrity).unwrap();
@@ -844,6 +929,89 @@ mod tests {
             assert_round_trip(&input, java_segments, TdfProfile::Java);
             assert_round_trip(&input, spec_segments, TdfProfile::Spec);
         }
+    }
+
+    #[test]
+    fn plans_adaptive_segments_without_reading_a_large_file() {
+        let gib = 1024 * MIB as u64;
+        let tib = 1024 * gib;
+        for (size, segment_size, spec_count, java_count) in [
+            (64 * gib, 2 * MIB, 32768, 32769),
+            (64 * gib + 1, 3 * MIB, 21846, 21846),
+            (256 * gib, 8 * MIB, 32768, 32769),
+            (2 * tib, 64 * MIB, 32768, 32769),
+        ] {
+            assert_eq!(writer_segment_size(size), segment_size);
+            assert_eq!(
+                writer_segment_count(size, segment_size, TdfProfile::Spec),
+                spec_count
+            );
+            assert_eq!(
+                writer_segment_count(size, segment_size, TdfProfile::Java),
+                java_count
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_a_source_shorter_or_longer_than_its_declared_length() {
+        let mut output = NamedTempFile::new().unwrap();
+        let data = b"payload";
+        assert!(matches!(
+            write_test_archive(&mut data.as_slice(), 8, output.as_file_mut(), TdfProfile::Spec),
+            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+        assert!(matches!(
+            write_test_archive(
+                &mut data.as_slice(),
+                6,
+                output.as_file_mut(),
+                TdfProfile::Java
+            ),
+            Err(Error::Invalid("plaintext grew during encryption"))
+        ));
+    }
+
+    #[test]
+    fn rejects_oversized_plaintext_before_contacting_kas() {
+        let input = NamedTempFile::new().unwrap();
+        input.as_file().set_len(MAX_PLAINTEXT + 1).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("sealed");
+        let kas = KasConfig::new("http://127.0.0.1:1", "unused-token").unwrap();
+        assert!(matches!(
+            create_tdf(input.path(), &output, &kas, ATTRIBUTE),
+            Err(Error::Limit("plaintext size"))
+        ));
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn accepts_zip64_with_legacy_entry_counts_and_rejects_conflicting_sizes() {
+        let mut fixture = NamedTempFile::new().unwrap();
+        let mut zip = ZipWriter::new(fixture.as_file_mut());
+        zip.set_raw_zip64_extensible_data_sector(Box::new([]));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        zip.start_file(PAYLOAD, options.large_file(true)).unwrap();
+        zip.write_all(b"payload").unwrap();
+        zip.start_file(SPEC_MANIFEST, options).unwrap();
+        zip.write_all(b"{}").unwrap();
+        zip.finish().unwrap();
+        let mut archive = open_archive(fixture.reopen().unwrap()).unwrap();
+        assert_eq!(
+            archive_entry(&mut archive, PAYLOAD, MAX_PAYLOAD)
+                .unwrap()
+                .size(),
+            7
+        );
+
+        let file = fixture.as_file_mut();
+        file.seek(SeekFrom::End(-10)).unwrap();
+        file.write_all(&0_u32.to_le_bytes()).unwrap();
+        assert!(matches!(
+            open_archive(fixture.reopen().unwrap()),
+            Err(Error::Invalid("invalid ZIP64 directory"))
+        ));
     }
 
     #[test]
@@ -903,6 +1071,63 @@ mod tests {
         )
         .unwrap();
         assert_eq!(opened, b"payload");
+    }
+
+    #[test]
+    fn manifest_total_uses_the_full_plaintext_limit() {
+        let segment_count = (MAX_PLAINTEXT / MAX_SEGMENT_SIZE as u64) as usize;
+        for extra_byte in [false, true] {
+            let fixture = rewrite_spec_fixture(PAYLOAD, |manifest| {
+                let info = &mut manifest["encryptionInformation"]["integrityInformation"];
+                let mut segment = info["segments"][0].clone();
+                segment["segmentSize"] = MAX_SEGMENT_SIZE.into();
+                segment["encryptedSegmentSize"] = (MAX_SEGMENT_SIZE + OVERHEAD).into();
+                let mut segments = vec![segment.clone(); segment_count];
+                if extra_byte {
+                    segment["segmentSize"] = 1.into();
+                    segment["encryptedSegmentSize"] = (1 + OVERHEAD).into();
+                    segments.push(segment);
+                }
+                info["segments"] = segments.into();
+                info["segmentSizeDefault"] = MAX_SEGMENT_SIZE.into();
+                info["encryptedSegmentSizeDefault"] = (MAX_SEGMENT_SIZE + OVERHEAD).into();
+            });
+            let mut archive = open_archive(fixture.reopen().unwrap()).unwrap();
+            let result = read_manifest(&mut archive);
+            if extra_byte {
+                assert!(matches!(result, Err(Error::Limit("plaintext size"))));
+            } else {
+                assert_eq!(
+                    result.unwrap().2,
+                    MAX_PLAINTEXT + segment_count as u64 * OVERHEAD as u64
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn refuses_a_preexisting_destination_and_a_destination_created_during_open() {
+        let fixture = test_archive(b"payload");
+        let workspace = tempfile::tempdir().unwrap();
+        let output = workspace.path().join("output.bin");
+        let existing = b"existing output";
+        std::fs::write(&output, existing).unwrap();
+        let result = open_tdf_with_rewrap(fixture.path(), &output, KAS, |_, _| {
+            panic!("rewrap attempted with an existing destination")
+        });
+        assert!(
+            matches!(result, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists)
+        );
+        std::fs::remove_file(&output).unwrap();
+        let result = open_tdf_with_rewrap(fixture.path(), &output, KAS, |_, _| {
+            std::fs::write(&output, existing).unwrap();
+            Ok(Zeroizing::new(*KEY))
+        });
+        assert!(
+            matches!(result, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(std::fs::read(&output).unwrap(), existing);
+        assert_eq!(std::fs::read_dir(workspace.path()).unwrap().count(), 1);
     }
 
     #[test]

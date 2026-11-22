@@ -12,6 +12,12 @@ fn packaged_sdk_federation() {
     run_harness("federation.py", false);
 }
 
+#[test]
+#[ignore = "starts OpenTDF and measures packaged SDK file I/O"]
+fn packaged_sdk_large_payloads() {
+    run_harness("large_payloads.py", true);
+}
+
 fn run_harness(script: &str, start_stack: bool) {
     let rust_sdk = Path::new(env!("CARGO_MANIFEST_DIR"));
     let harness = rust_sdk.join("tests/interop");
