@@ -1,13 +1,44 @@
-//! Independent Rust SDK project for the Trusted Data Format.
-//!
-//! The initial release exposes package version metadata for local integration checks.
-//! TDF container processing, encryption, key access, and policy are pending implementation.
-//!
-//! ```
-//! println!("OpenTDF Rust SDK {}", opentdf_rust_sdk::version());
-//! ```
+//! Read and write encrypted ZIP TDFs using the OpenTDF Java 0.19.1 profile.
+
+mod kas;
+mod tdf;
+
+pub use kas::KasConfig;
+pub use tdf::{create_tdf, open_tdf};
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid TDF: {0}")]
+    Invalid(&'static str),
+    #[error("TDF limit exceeded: {0}")]
+    Limit(&'static str),
+    #[error("invalid KAS configuration: {0}")]
+    Configuration(&'static str),
+    #[error("KAS authentication failed")]
+    Authentication,
+    #[error("KAS denied access")]
+    PermissionDenied,
+    #[error("KAS request failed: {0}")]
+    Kas(&'static str),
+    #[error("cryptographic operation failed")]
+    Crypto,
+}
+
+impl From<openssl::error::ErrorStack> for Error {
+    fn from(_: openssl::error::ErrorStack) -> Self {
+        Self::Crypto
+    }
+}
 
 /// Returns the SDK version declared in the crate's Cargo manifest.
+///
+/// ```
+/// println!("{}", opentdf_rust_sdk::version());
+/// ```
 #[must_use]
 pub const fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -15,11 +46,9 @@ pub const fn version() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::version;
-
     #[test]
     fn version_is_available_at_compile_time() {
-        const SDK_VERSION: &str = version();
+        const SDK_VERSION: &str = super::version();
         assert_eq!(SDK_VERSION, env!("CARGO_PKG_VERSION"));
     }
 }

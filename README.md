@@ -3,9 +3,14 @@
 Rust library for the Trusted Data Format (TDF), a format for packaging
 encrypted data with its access policy.
 
+Reads and writes the ZIP profile used by OpenTDF Java 0.19.1, with one RSA KAS,
+one policy attribute, and payloads up to 64 MiB. Supply a bearer token for the
+configured KAS. The input and output are files, and the destination must be new.
+
 ## Use it in a local crate
 
-With Rust 1.88 or newer, run this from your crate:
+Install Rust 1.88 or newer and OpenSSL development headers. On macOS, Homebrew
+provides OpenSSL and pkg-config. Run this from your crate:
 
 ```sh
 cargo add --path /path/to/opentdf-rust-sdk
@@ -16,6 +21,10 @@ To try the example from this checkout:
 ```sh
 cargo run --locked --manifest-path examples/embed/Cargo.toml
 ```
+
+Use `KasConfig::new(kas_origin, access_token)` to configure the trusted KAS.
+Call `create_tdf(input, output, &kas, attribute_fqn)` to encrypt, or
+`open_tdf(input, output, &kas)` to decrypt.
 
 ## Work on the SDK
 
