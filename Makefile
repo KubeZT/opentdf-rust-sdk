@@ -16,4 +16,8 @@ PYTHON_SDK ?= ../opentdf-python-sdk
 
 .PHONY: test-e2e
 test-e2e:
-	PYTHON="$(PYTHON)" PYTHON_SDK="$(PYTHON_SDK)" cargo test --locked --test e2e -- --ignored --nocapture
+	PYTHON="$(PYTHON)" PYTHON_SDK="$(PYTHON_SDK)" cargo test --locked --test e2e -- --ignored --nocapture --test-threads=1
+
+.PHONY: test-federation
+test-federation:
+	PYTHON="$(PYTHON)" PYTHON_SDK="$(PYTHON_SDK)" cargo test --locked --test e2e packaged_sdk_federation -- --ignored --nocapture

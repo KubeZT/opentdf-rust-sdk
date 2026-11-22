@@ -238,7 +238,7 @@ pub fn create_tdf_with_profile(
     let access = KeyAccess {
         r#type: "wrapped".into(),
         protocol: "kas".into(),
-        url: kas.origin().into(),
+        url: kas.manifest_origin().into(),
         kid,
         sid: String::new(),
         schema_version: "1.0".into(),
@@ -272,7 +272,7 @@ pub fn open_tdf(
     open_tdf_with_rewrap(
         input.as_ref(),
         output.as_ref(),
-        kas.origin(),
+        kas.manifest_origin(),
         |policy, access| kas.rewrap(policy, access),
     )
 }
@@ -280,14 +280,14 @@ pub fn open_tdf(
 fn open_tdf_with_rewrap(
     input: &Path,
     output: &Path,
-    kas_origin: &str,
+    manifest_origin: &str,
     rewrap: impl FnOnce(&str, &KeyAccess) -> Result<Zeroizing<[u8; 32]>, Error>,
 ) -> Result<(), Error> {
     let mut archive = open_archive(File::open(input)?)?;
     let (profile, manifest, expected_size) = read_manifest(&mut archive)?;
     let enc = manifest.encryption_information;
     let [access] = enc.key_access;
-    if access.url != kas_origin {
+    if access.url != manifest_origin {
         return Err(Error::Invalid(
             "KAS origin does not match configured origin",
         ));
@@ -992,6 +992,41 @@ mod tests {
             ))
         ));
         assert!(!output.exists());
+    }
+
+    #[test]
+    fn trusted_route_requires_the_exact_archived_kas_origin() {
+        let archive = test_archive(b"payload");
+        let original = std::fs::read(archive.path()).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("opened");
+        let endpoint = "http://127.0.0.1:1";
+        let kas = KasConfig::new(endpoint, "unused-token")
+            .unwrap()
+            .with_manifest_origin("https://kas.example.com:443")
+            .unwrap();
+        assert!(matches!(
+            open_tdf_with_rewrap(archive.path(), &output, kas.manifest_origin(), |_, _| {
+                panic!("rewrap attempted with an untrusted archive origin")
+            }),
+            Err(Error::Invalid(
+                "KAS origin does not match configured origin"
+            ))
+        ));
+        assert!(!output.exists());
+        let kas = kas.with_manifest_origin(KAS).unwrap();
+        open_tdf_with_rewrap(
+            archive.path(),
+            &output,
+            kas.manifest_origin(),
+            |_, access| {
+                assert_eq!(access.url, KAS);
+                Ok(Zeroizing::new(*KEY))
+            },
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"payload");
+        assert_eq!(std::fs::read(archive.path()).unwrap(), original);
     }
 
     #[test]

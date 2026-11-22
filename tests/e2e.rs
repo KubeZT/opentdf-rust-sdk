@@ -3,24 +3,34 @@ use std::{env, path::Path, process::Command};
 #[test]
 #[ignore = "starts the local OpenTDF test stack"]
 fn packaged_sdk_interoperability() {
+    run_harness("matrix.py", true);
+}
+
+#[test]
+#[ignore = "starts isolated OpenTDF sites"]
+fn packaged_sdk_federation() {
+    run_harness("federation.py", false);
+}
+
+fn run_harness(script: &str, start_stack: bool) {
     let rust_sdk = Path::new(env!("CARGO_MANIFEST_DIR"));
     let harness = rust_sdk.join("tests/interop");
     let python = env::var_os("PYTHON").unwrap_or_else(|| "python3".into());
     let python_sdk = env::var_os("PYTHON_SDK")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| rust_sdk.join("../opentdf-python-sdk"));
-
-    let status = Command::new(&python)
-        .arg(harness.join("with_platform.py"))
-        .arg("--")
-        .arg(&python)
+    let mut command = Command::new(&python);
+    if start_stack {
+        command
+            .arg(harness.join("with_platform.py"))
+            .arg("--")
+            .arg(&python);
+    }
+    let status = command
         .arg("-B")
-        .arg(harness.join("matrix.py"))
+        .arg(harness.join(script))
         .arg(python_sdk)
         .status()
         .expect("start the OpenTDF integration harness");
-    assert!(
-        status.success(),
-        "interoperability matrix exited with {status}"
-    );
+    assert!(status.success(), "{script} exited with {status}");
 }

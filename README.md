@@ -29,6 +29,14 @@ by OpenTDF Java 0.19.1. To write the profile that uses `manifest.json`,
 `create_tdf_with_profile(input, output, &kas, attribute_fqn, TdfProfile::Spec)`.
 Use `open_tdf(input, output, &kas)` to detect the profile and decrypt.
 
+For a KAS that serves archives issued under another trusted origin, use
+`KasConfig::new(kas_endpoint, access_token)?.with_manifest_origin(archive_origin)?`.
+The service at `kas_endpoint` must hold the appropriate KAS key and enforce
+the archive policy. New archives record `archive_origin`, and opening requires
+that exact origin in the manifest. HTTP requests and bearer tokens go only to
+`kas_endpoint`. The example driver uses `OTDF_KAS_URL` for the endpoint and
+`OTDF_MANIFEST_KAS_URL` for the optional archive origin.
+
 ## Work on the SDK
 
 ```sh

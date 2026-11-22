@@ -16,35 +16,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ureq::{Agent, http::Uri};
 use zeroize::Zeroizing;
 
-/// The trusted KAS origin and an OAuth bearer token issued for that service.
+/// The KAS endpoint, its OAuth bearer token, and an optional trusted archive origin.
 pub struct KasConfig {
-    origin: String,
+    endpoint: String,
+    manifest_origin: Option<String>,
     token: Zeroizing<String>,
     agent: Agent,
 }
 
 impl KasConfig {
     /// Uses HTTPS, with HTTP available for loopback development endpoints.
-    pub fn new(origin: &str, access_token: impl Into<String>) -> Result<Self, Error> {
-        let origin = origin.trim_end_matches('/');
-        let uri: Uri = origin
-            .parse()
-            .map_err(|_| Error::Configuration("invalid KAS origin"))?;
-        let host = uri.host().ok_or(Error::Configuration("missing KAS host"))?;
-        let loopback = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
-        if origin.contains('#')
-            || uri
-                .authority()
-                .is_some_and(|authority| authority.as_str().contains('@'))
-            || uri.path() != "/"
-            || uri.query().is_some()
-            || !(uri.scheme_str() == Some("https")
-                || (uri.scheme_str() == Some("http") && loopback))
-        {
-            return Err(Error::Configuration(
-                "expected an HTTPS origin or loopback HTTP origin",
-            ));
-        }
+    pub fn new(endpoint: &str, access_token: impl Into<String>) -> Result<Self, Error> {
+        let endpoint = validated_origin(endpoint)?;
         let token = Zeroizing::new(access_token.into());
         if token.is_empty()
             || !token
@@ -61,20 +44,30 @@ impl KasConfig {
             .build()
             .into();
         Ok(Self {
-            origin: origin.to_owned(),
+            endpoint: endpoint.to_owned(),
+            manifest_origin: None,
             token,
             agent,
         })
     }
 
-    pub(crate) fn origin(&self) -> &str {
-        &self.origin
+    /// Configures the single trusted KAS origin used in the archive.
+    ///
+    /// New archives record this origin. Readers require an exact match. Requests
+    /// and bearer tokens still go to the endpoint passed to [Self::new].
+    pub fn with_manifest_origin(mut self, origin: &str) -> Result<Self, Error> {
+        self.manifest_origin = Some(validated_origin(origin)?.to_owned());
+        Ok(self)
+    }
+
+    pub(crate) fn manifest_origin(&self) -> &str {
+        self.manifest_origin.as_deref().unwrap_or(&self.endpoint)
     }
 
     fn request<T: DeserializeOwned>(&self, method: &str, body: impl Serialize) -> Result<T, Error> {
         let mut response = self
             .agent
-            .post(format!("{}/kas.AccessService/{method}", self.origin))
+            .post(format!("{}/kas.AccessService/{method}", self.endpoint))
             .header("Connect-Protocol-Version", "1")
             .header("Authorization", format!("Bearer {}", self.token.as_str()))
             .send_json(body)
@@ -180,6 +173,41 @@ impl KasConfig {
     }
 }
 
+fn validated_origin(origin: &str) -> Result<&str, Error> {
+    let invalid = || Error::Configuration("expected an HTTPS origin or loopback HTTP origin");
+    if !origin.is_ascii()
+        || origin
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        || origin.contains(['?', '#', '@', '\\'])
+    {
+        return Err(invalid());
+    }
+    let uri: Uri = origin.parse().map_err(|_| invalid())?;
+    let host = uri
+        .host()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(invalid)?;
+    let port = uri
+        .authority()
+        .and_then(|authority| authority.as_str().strip_prefix(host))
+        .ok_or_else(invalid)?;
+    let valid_port = port.is_empty()
+        || port.strip_prefix(':').is_some_and(|port| {
+            !port.is_empty()
+                && port.bytes().all(|byte| byte.is_ascii_digit())
+                && port.parse::<u16>().is_ok()
+        });
+    let loopback = host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "[::1]");
+    if uri.path() != "/"
+        || !valid_port
+        || !(uri.scheme_str() == Some("https") || (uri.scheme_str() == Some("http") && loopback))
+    {
+        return Err(invalid());
+    }
+    Ok(origin.strip_suffix('/').unwrap_or(origin))
+}
+
 pub(crate) fn wrap_key(key: &PKey<Public>, dek: &[u8; 32]) -> Result<String, Error> {
     // This RSA-OAEP parameter set is part of the Java/KAS wire profile.
     let mut encrypt = Encrypter::new(key)?;
@@ -189,4 +217,58 @@ pub(crate) fn wrap_key(key: &PKey<Public>, dek: &[u8; 32]) -> Result<String, Err
     let mut wrapped = vec![0; encrypt.encrypt_len(dek)?];
     let len = encrypt.encrypt(dek, &mut wrapped)?;
     Ok(STANDARD.encode(&wrapped[..len]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ENDPOINT: &str = "http://127.0.0.1:3000";
+    const TOKEN: &str = "fixture-secret";
+
+    #[test]
+    fn manifest_origin_can_differ_from_the_transport_endpoint() {
+        let kas = KasConfig::new(&format!("{ENDPOINT}/"), TOKEN).unwrap();
+        assert_eq!(kas.manifest_origin(), ENDPOINT);
+        let kas = kas
+            .with_manifest_origin("https://archive.example:443/")
+            .unwrap();
+        assert_eq!(kas.manifest_origin(), "https://archive.example:443");
+        assert_eq!(kas.endpoint, ENDPOINT);
+        for origin in ["http://LOCALHOST:3000", "http://[::1]:3000"] {
+            assert_eq!(
+                KasConfig::new(origin, TOKEN).unwrap().manifest_origin(),
+                origin
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_endpoint_and_archive_origins_without_echoing_credentials() {
+        for origin in [
+            "https://archive.example/path",
+            "https://archive.example//",
+            "https://archive.example?",
+            "https://archive.example#",
+            "https://user:fixture-secret@archive.example",
+            "https://archive.example:",
+            "https://archive.example:65536",
+            "https://archive.example\n",
+            "https://archive.example\\",
+            "http://archive.example",
+        ] {
+            for result in [
+                KasConfig::new(origin, TOKEN),
+                KasConfig::new(ENDPOINT, TOKEN)
+                    .unwrap()
+                    .with_manifest_origin(origin),
+            ] {
+                let error = match result {
+                    Err(error @ Error::Configuration(_)) => error,
+                    _ => panic!("invalid origin accepted"),
+                };
+                assert!(!format!("{error} {error:?}").contains(TOKEN));
+            }
+        }
+    }
 }
