@@ -1,10 +1,10 @@
-//! Read and write encrypted ZIP TDFs using the OpenTDF Java 0.19.1 profile.
+//! Read and write encrypted ZIP TDFs in the Java and specification profiles.
 
 mod kas;
 mod tdf;
 
 pub use kas::KasConfig;
-pub use tdf::{create_tdf, open_tdf};
+pub use tdf::{TdfProfile, create_tdf, create_tdf_with_profile, open_tdf};
 
 use thiserror::Error;
 

@@ -19,7 +19,8 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
-const MANIFEST: &str = "0.manifest.json";
+const JAVA_MANIFEST: &str = "0.manifest.json";
+const SPEC_MANIFEST: &str = "manifest.json";
 const PAYLOAD: &str = "0.payload";
 const PROFILE_VERSION: &str = "4.3.0";
 const SEGMENT_SIZE: usize = 2 * 1024 * 1024;
@@ -33,12 +34,36 @@ const OVERHEAD: usize = IV_SIZE + TAG_SIZE;
 const MAX_PAYLOAD: usize = MAX_PLAINTEXT + MAX_SEGMENTS * OVERHEAD;
 const MAX_ARCHIVE: u64 = (MAX_PAYLOAD + MAX_MANIFEST + 64 * 1024) as u64;
 
+/// The format profile used to write a ZIP TDF.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TdfProfile {
+    /// The legacy ZIP layout used by OpenTDF Java 0.19.1.
+    Java,
+    /// The specification's manifest naming, version placement, and policy binding.
+    Spec,
+}
+
+impl TdfProfile {
+    fn manifest_name(self) -> &'static str {
+        match self {
+            Self::Java => JAVA_MANIFEST,
+            Self::Spec => SPEC_MANIFEST,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Manifest {
-    schema_version: String,
+    #[serde(
+        default,
+        deserialize_with = "present_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    schema_version: Option<String>,
     encryption_information: EncryptionInformation,
     payload: Payload,
+    #[serde(default)]
     assertions: [serde_json::Value; 0],
 }
 
@@ -80,6 +105,8 @@ struct PolicyBinding {
 struct Method {
     algorithm: String,
     is_streamable: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    iv: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -115,8 +142,16 @@ struct Payload {
     r#type: String,
     url: String,
     protocol: String,
+    #[serde(default)]
     mime_type: String,
     is_encrypted: bool,
+    #[serde(
+        rename = "tdf_spec_version",
+        default,
+        deserialize_with = "present_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    spec_version: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -139,6 +174,18 @@ struct Attribute {
     attribute: String,
     #[serde(default)]
     is_default: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    display_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub_key: String,
+    #[serde(rename = "kasURL", default, skip_serializing_if = "String::is_empty")]
+    kas_url: String,
+}
+
+fn present_string<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 /// Encrypts a file for one attribute and writes a Java-compatible ZIP TDF.
@@ -149,8 +196,19 @@ pub fn create_tdf(
     kas: &KasConfig,
     attribute: &str,
 ) -> Result<(), Error> {
-    let attribute = attribute.to_owned();
-    if !valid_attribute(&attribute) {
+    create_tdf_with_profile(input, output, kas, attribute, TdfProfile::Java)
+}
+
+/// Encrypts a file for one attribute and writes a ZIP TDF in the selected profile.
+/// The destination must not exist. Supports plaintext up to 64 MiB.
+pub fn create_tdf_with_profile(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    kas: &KasConfig,
+    attribute: &str,
+    profile: TdfProfile,
+) -> Result<(), Error> {
+    if !valid_attribute(attribute) {
         return Err(Error::Configuration(
             "expected an HTTPS attribute value FQN",
         ));
@@ -163,8 +221,11 @@ pub fn create_tdf(
         uuid: Uuid::new_v4().to_string(),
         body: PolicyBody {
             data_attributes: [Attribute {
-                attribute,
+                attribute: attribute.into(),
                 is_default: false,
+                display_name: String::new(),
+                pub_key: String::new(),
+                kas_url: String::new(),
             }],
             dissem: [],
         },
@@ -185,16 +246,23 @@ pub fn create_tdf(
         encrypted_metadata: String::new(),
         policy_binding: PolicyBinding {
             alg: "HS256".into(),
-            hash: policy_hash(&dek, &policy)?,
+            hash: policy_hash(profile, &dek, &policy)?,
         },
     };
     let output = output.as_ref();
     let mut temporary = temporary_output(output)?;
-    write_archive(&mut input, temporary.as_file_mut(), &dek, policy, access)?;
+    write_archive(
+        &mut input,
+        temporary.as_file_mut(),
+        &dek,
+        policy,
+        access,
+        profile,
+    )?;
     publish(temporary, output)
 }
 
-/// Decrypts one Java-compatible ZIP TDF through the configured KAS.
+/// Detects the ZIP TDF profile and decrypts through the configured KAS.
 /// Only a fully authenticated plaintext is published. The destination must not exist.
 pub fn open_tdf(
     input: impl AsRef<Path>,
@@ -202,7 +270,7 @@ pub fn open_tdf(
     kas: &KasConfig,
 ) -> Result<(), Error> {
     let mut archive = open_archive(File::open(input)?)?;
-    let (manifest, expected_size) = read_manifest(&mut archive)?;
+    let (profile, manifest, expected_size) = read_manifest(&mut archive)?;
     let enc = manifest.encryption_information;
     let [access] = enc.key_access;
     if access.url != kas.origin() {
@@ -210,13 +278,13 @@ pub fn open_tdf(
             "KAS origin does not match configured origin",
         ));
     }
-    let payload = archive_entry(&mut archive, PAYLOAD, MAX_PAYLOAD)?;
+    let payload = archive_entry(&mut archive, &manifest.payload.url, MAX_PAYLOAD)?;
     if payload.size() != expected_size as u64 {
         return Err(Error::Invalid("payload length mismatch"));
     }
 
     let dek = kas.rewrap(&enc.policy, &access)?;
-    let expected = policy_hash(&dek, &enc.policy)?;
+    let expected = policy_hash(profile, &dek, &enc.policy)?;
     if access.policy_binding.hash.len() != expected.len()
         || !memcmp::eq(access.policy_binding.hash.as_bytes(), expected.as_bytes())
     {
@@ -240,6 +308,7 @@ fn write_archive(
     dek: &[u8; 32],
     policy: String,
     access: KeyAccess,
+    profile: TdfProfile,
 ) -> Result<(), Error> {
     let mut zip = ZipWriter::new(output);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
@@ -258,6 +327,9 @@ fn write_archive(
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e.into()),
             }
+        }
+        if profile == TdfProfile::Spec && segment_size == 0 && !segments.is_empty() {
+            break;
         }
         total += segment_size;
         if total > MAX_PLAINTEXT {
@@ -289,13 +361,14 @@ fn write_archive(
         }
     }
     let manifest = Manifest {
-        schema_version: PROFILE_VERSION.into(),
+        schema_version: (profile == TdfProfile::Java).then(|| PROFILE_VERSION.into()),
         encryption_information: EncryptionInformation {
             r#type: "split".into(),
             key_access: [access],
             method: Method {
                 algorithm: "AES-256-GCM".into(),
                 is_streamable: true,
+                iv: String::new(),
             },
             integrity_information: IntegrityInformation {
                 root_signature: RootSignature {
@@ -315,10 +388,12 @@ fn write_archive(
             protocol: "zip".into(),
             mime_type: "application/octet-stream".into(),
             is_encrypted: true,
+            spec_version: (profile == TdfProfile::Spec).then(|| PROFILE_VERSION.into()),
         },
         assertions: [],
     };
-    zip.start_file(MANIFEST, options).map_err(zip_error)?;
+    zip.start_file(profile.manifest_name(), options)
+        .map_err(zip_error)?;
     serde_json::to_writer(&mut zip, &manifest).map_err(|_| Error::Invalid("manifest write"))?;
     zip.finish().map_err(zip_error)?;
     Ok(())
@@ -377,11 +452,47 @@ fn open_archive(mut file: File) -> Result<ZipArchive<File>, Error> {
     if size > 4096 || offset.checked_add(size) != Some(len - footer_size) {
         return Err(Error::Invalid("invalid ZIP directory"));
     }
-    let archive = ZipArchive::new(file).map_err(zip_error)?;
-    if archive.len() != 2 || archive.offset() != 0 {
+    let mut local_headers = file.try_clone()?;
+    let mut archive = ZipArchive::new(file).map_err(zip_error)?;
+    if archive.len() != 2
+        || archive.offset() != 0
+        || archive.has_duplicate_names()
+        || archive.has_overlapping_entries().map_err(zip_error)?
+    {
         return Err(Error::Invalid("invalid ZIP members"));
     }
+    for index in 0..archive.len() {
+        let entry = archive.by_index_raw(index).map_err(zip_error)?;
+        validate_local_header(&mut local_headers, &entry)?;
+    }
     Ok(archive)
+}
+
+fn validate_local_header(
+    file: &mut File,
+    entry: &zip::read::ZipFile<'_, File>,
+) -> Result<(), Error> {
+    let mut header = [0_u8; 30];
+    file.seek(SeekFrom::Start(entry.header_start()))?;
+    file.read_exact(&mut header)?;
+    let flags = u16::from_le_bytes([header[6], header[7]]);
+    let name_len = usize::from(u16::from_le_bytes([header[26], header[27]]));
+    // Java uses size sentinels in streamed local headers. The central directory
+    // supplies bounded sizes, while the local method and name must match.
+    if header[..4] != [0x50, 0x4b, 0x03, 0x04]
+        || header[8..10] != [0, 0]
+        || flags & 1 != 0
+        || (flags & 8 != 0) != entry.flags().is_using_data_descriptor()
+        || name_len != entry.name_raw().len()
+    {
+        return Err(Error::Invalid("inconsistent ZIP local header"));
+    }
+    let mut name = vec![0; name_len];
+    file.read_exact(&mut name)?;
+    if name != entry.name_raw() {
+        return Err(Error::Invalid("inconsistent ZIP local header name"));
+    }
+    Ok(())
 }
 
 fn archive_entry<'a>(
@@ -404,8 +515,16 @@ fn archive_entry<'a>(
     Ok(entry)
 }
 
-fn read_manifest(archive: &mut ZipArchive<File>) -> Result<(Manifest, usize), Error> {
-    let mut member = archive_entry(archive, MANIFEST, MAX_MANIFEST)?;
+fn read_manifest(archive: &mut ZipArchive<File>) -> Result<(TdfProfile, Manifest, usize), Error> {
+    let profile = match (
+        archive.index_for_name_raw(JAVA_MANIFEST.as_bytes()),
+        archive.index_for_name_raw(SPEC_MANIFEST.as_bytes()),
+    ) {
+        (Some(_), None) => TdfProfile::Java,
+        (None, Some(_)) => TdfProfile::Spec,
+        _ => return Err(Error::Invalid("expected exactly one TDF manifest")),
+    };
+    let mut member = archive_entry(archive, profile.manifest_name(), MAX_MANIFEST)?;
     let mut bytes = Vec::with_capacity(member.size() as usize);
     member.read_to_end(&mut bytes)?;
     let manifest: Manifest =
@@ -414,14 +533,26 @@ fn read_manifest(archive: &mut ZipArchive<File>) -> Result<(Manifest, usize), Er
     let access = &enc.key_access[0];
     let info = &enc.integrity_information;
     let payload = &manifest.payload;
-    if manifest.schema_version != PROFILE_VERSION
+    let valid_layout = match profile {
+        TdfProfile::Java => {
+            manifest.schema_version.as_deref() == Some(PROFILE_VERSION)
+                && payload.spec_version.is_none()
+                && payload.url == PAYLOAD
+        }
+        TdfProfile::Spec => {
+            manifest.schema_version.is_none()
+                && payload.spec_version.as_deref() == Some(PROFILE_VERSION)
+                && valid_payload_name(&payload.url)
+        }
+    };
+    if !valid_layout
         || payload.r#type != "reference"
-        || payload.url != PAYLOAD
         || payload.protocol != "zip"
         || !payload.is_encrypted
         || enc.r#type != "split"
         || enc.method.algorithm != "AES-256-GCM"
         || !enc.method.is_streamable
+        || !enc.method.iv.is_empty()
         || info.segment_hash_alg != "GMAC"
         || info.root_signature.alg != "HS256"
         || access.r#type != "wrapped"
@@ -432,10 +563,21 @@ fn read_manifest(archive: &mut ZipArchive<File>) -> Result<(Manifest, usize), Er
         || !access.sid.is_empty()
         || access.kid.is_empty()
     {
-        return Err(Error::Invalid("unsupported Java ZIP TDF profile"));
+        return Err(Error::Invalid("unsupported ZIP TDF profile"));
     }
     decode_fixed(&access.wrapped_key, 256)?;
-    decode_fixed(&access.policy_binding.hash, 64)?;
+    let binding_size = match profile {
+        TdfProfile::Java => 64,
+        TdfProfile::Spec => 32,
+    };
+    let binding = decode_fixed(&access.policy_binding.hash, binding_size)?;
+    if profile == TdfProfile::Java
+        && !binding
+            .iter()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(Error::Invalid("invalid policy binding encoding"));
+    }
     decode_fixed(&info.root_signature.sig, 32)?;
     let policy_bytes = STANDARD
         .decode(&enc.policy)
@@ -445,6 +587,9 @@ fn read_manifest(archive: &mut ZipArchive<File>) -> Result<(Manifest, usize), Er
     let attribute = &policy.body.data_attributes[0];
     if Uuid::parse_str(&policy.uuid).is_err()
         || attribute.is_default
+        || !attribute.display_name.is_empty()
+        || !attribute.pub_key.is_empty()
+        || !attribute.kas_url.is_empty()
         || !valid_attribute(&attribute.attribute)
     {
         return Err(Error::Invalid("policy must have one attribute"));
@@ -478,7 +623,7 @@ fn read_manifest(archive: &mut ZipArchive<File>) -> Result<(Manifest, usize), Er
         }
     }
     let expected_size = total + info.segments.len() * OVERHEAD;
-    Ok((manifest, expected_size))
+    Ok((profile, manifest, expected_size))
 }
 
 fn decrypt_payload(
@@ -539,6 +684,16 @@ fn valid_attribute(attribute: &str) -> bool {
         )
 }
 
+fn valid_payload_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !name.starts_with('.')
+        && !matches!(name, JAVA_MANIFEST | SPEC_MANIFEST)
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
+
 fn temporary_output(output: &Path) -> Result<NamedTempFile, Error> {
     let dir = output
         .parent()
@@ -561,12 +716,16 @@ fn hmac(key: &[u8], data: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(signer.sign_to_vec()?)
 }
 
-fn policy_hash(key: &[u8; 32], policy: &str) -> Result<String, Error> {
+fn policy_hash(profile: TdfProfile, key: &[u8; 32], policy: &str) -> Result<String, Error> {
     use std::fmt::Write as _;
 
+    let digest = hmac(key, policy.as_bytes())?;
+    if profile == TdfProfile::Spec {
+        return Ok(STANDARD.encode(digest));
+    }
     // The Java writer uses Base64 over the lower-case hexadecimal digest.
     let mut hex = String::with_capacity(64);
-    for byte in hmac(key, policy.as_bytes())? {
+    for byte in digest {
         write!(hex, "{byte:02x}").expect("String writes cannot fail");
     }
     Ok(STANDARD.encode(hex))
@@ -595,6 +754,10 @@ mod tests {
     const KEY: &[u8; 32] = &[7; 32];
 
     fn test_archive(plaintext: &[u8]) -> NamedTempFile {
+        test_profile_archive(plaintext, TdfProfile::Java)
+    }
+
+    fn test_profile_archive(plaintext: &[u8], profile: TdfProfile) -> NamedTempFile {
         let mut archive = NamedTempFile::new().unwrap();
         let policy = STANDARD.encode(
             serde_json::to_vec(&Policy {
@@ -603,6 +766,9 @@ mod tests {
                     data_attributes: [Attribute {
                         attribute: ATTRIBUTE.into(),
                         is_default: false,
+                        display_name: String::new(),
+                        pub_key: String::new(),
+                        kas_url: String::new(),
                     }],
                     dissem: [],
                 },
@@ -616,21 +782,30 @@ mod tests {
             wrapped_key: STANDARD.encode([0; 256]),
             policy_binding: PolicyBinding {
                 alg: "HS256".into(),
-                hash: policy_hash(KEY, &policy).unwrap(),
+                hash: policy_hash(profile, KEY, &policy).unwrap(),
             },
             encrypted_metadata: String::new(),
             kid: "r1".into(),
             sid: String::new(),
             schema_version: "1.0".into(),
         };
-        write_archive(&mut &*plaintext, archive.as_file_mut(), KEY, policy, access).unwrap();
+        write_archive(
+            &mut &*plaintext,
+            archive.as_file_mut(),
+            KEY,
+            policy,
+            access,
+            profile,
+        )
+        .unwrap();
         archive
     }
 
-    fn assert_round_trip(plaintext: &[u8], segment_count: usize) {
-        let fixture = test_archive(plaintext);
+    fn assert_round_trip(plaintext: &[u8], segment_count: usize, profile: TdfProfile) {
+        let fixture = test_profile_archive(plaintext, profile);
         let mut archive = open_archive(fixture.reopen().unwrap()).unwrap();
-        let (manifest, expected_len) = read_manifest(&mut archive).unwrap();
+        let (detected, manifest, expected_len) = read_manifest(&mut archive).unwrap();
+        assert_eq!(detected, profile);
         let integrity = manifest.encryption_information.integrity_information;
         assert_eq!(integrity.segments.len(), segment_count);
         assert_eq!(expected_len, plaintext.len() + segment_count * OVERHEAD);
@@ -642,21 +817,125 @@ mod tests {
 
     #[test]
     fn round_trips_empty_and_segment_boundary_payloads() {
-        for (size, segments) in [
-            (0, 1),
-            (SEGMENT_SIZE - 1, 1),
-            (SEGMENT_SIZE, 2),
-            (SEGMENT_SIZE + 1, 2),
-            (SEGMENT_SIZE * 2, 3),
+        for (size, java_segments, spec_segments) in [
+            (0, 1, 1),
+            (SEGMENT_SIZE - 1, 1, 1),
+            (SEGMENT_SIZE, 2, 1),
+            (SEGMENT_SIZE + 1, 2, 2),
+            (SEGMENT_SIZE * 2, 3, 2),
         ] {
-            assert_round_trip(&vec![42; size], segments);
+            let input = vec![42; size];
+            assert_round_trip(&input, java_segments, TdfProfile::Java);
+            assert_round_trip(&input, spec_segments, TdfProfile::Spec);
         }
+    }
+
+    #[test]
+    fn policy_binding_matches_known_digests() {
+        assert_eq!(
+            policy_hash(TdfProfile::Spec, KEY, "cG9saWN5").unwrap(),
+            "ooUySnnKeSLaj+AGf5bRC/dxi3yu+nnlZ3aKj7LnCoU="
+        );
+        assert_eq!(
+            policy_hash(TdfProfile::Java, KEY, "cG9saWN5").unwrap(),
+            "YTI4NTMyNGE3OWNhNzkyMmRhOGZlMDA2N2Y5NmQxMGJmNzcxOGI3Y2FlZmE3OWU1Njc3NjhhOGZiMmU3MGE4NQ=="
+        );
+    }
+
+    fn rewrite_spec_fixture(
+        payload_name: &str,
+        edit_manifest: impl FnOnce(&mut serde_json::Value),
+    ) -> NamedTempFile {
+        let source = test_profile_archive(b"payload", TdfProfile::Spec);
+        let mut source = open_archive(source.reopen().unwrap()).unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_reader(
+            archive_entry(&mut source, SPEC_MANIFEST, MAX_MANIFEST).unwrap(),
+        )
+        .unwrap();
+        edit_manifest(&mut manifest);
+        let mut output = NamedTempFile::new().unwrap();
+        let mut zip = ZipWriter::new(output.as_file_mut());
+        zip.start_file(payload_name, SimpleFileOptions::default())
+            .unwrap();
+        std::io::copy(
+            &mut archive_entry(&mut source, PAYLOAD, MAX_PAYLOAD).unwrap(),
+            &mut zip,
+        )
+        .unwrap();
+        zip.start_file(SPEC_MANIFEST, SimpleFileOptions::default())
+            .unwrap();
+        serde_json::to_writer(&mut zip, &manifest).unwrap();
+        zip.finish().unwrap();
+        output
+    }
+
+    #[test]
+    fn reads_the_spec_payload_reference() {
+        let fixture = rewrite_spec_fixture("encrypted.bin", |manifest| {
+            manifest["payload"]["url"] = "encrypted.bin".into();
+        });
+        let mut archive = open_archive(fixture.reopen().unwrap()).unwrap();
+        let (profile, manifest, _) = read_manifest(&mut archive).unwrap();
+        assert_eq!(profile, TdfProfile::Spec);
+        let payload = archive_entry(&mut archive, &manifest.payload.url, MAX_PAYLOAD).unwrap();
+        let mut opened = Vec::new();
+        decrypt_payload(
+            payload,
+            &mut opened,
+            KEY,
+            &manifest.encryption_information.integrity_information,
+        )
+        .unwrap();
+        assert_eq!(opened, b"payload");
+    }
+
+    #[test]
+    fn rejects_a_spec_archive_with_a_legacy_version_field() {
+        for legacy_version in [PROFILE_VERSION.into(), serde_json::Value::Null] {
+            let fixture = rewrite_spec_fixture(PAYLOAD, |manifest| {
+                manifest["schemaVersion"] = legacy_version;
+            });
+            let mut archive = open_archive(fixture.reopen().unwrap()).unwrap();
+            assert!(matches!(
+                read_manifest(&mut archive),
+                Err(Error::Invalid(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_a_spec_archive_with_an_unsafe_payload_reference() {
+        let fixture = rewrite_spec_fixture("../payload.bin", |manifest| {
+            manifest["payload"]["url"] = "../payload.bin".into();
+        });
+        let mut archive = open_archive(fixture.reopen().unwrap()).unwrap();
+        assert!(matches!(
+            read_manifest(&mut archive),
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_inconsistent_zip_header_names() {
+        let mut fixture = test_archive(b"payload");
+        let file = fixture.as_file_mut();
+        // The first local header is for 0.payload. Change only its local name.
+        file.seek(SeekFrom::Start(30)).unwrap();
+        file.write_all(b"x").unwrap();
+        assert!(matches!(
+            open_archive(fixture.reopen().unwrap()),
+            Err(Error::Invalid(_))
+        ));
     }
 
     proptest::proptest! {
         #[test]
-        fn single_segment_binary_round_trip(plaintext in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..512)) {
-            assert_round_trip(&plaintext, 1);
+        fn single_segment_binary_round_trip(
+            plaintext in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..512),
+            spec in proptest::prelude::any::<bool>(),
+        ) {
+            let profile = if spec { TdfProfile::Spec } else { TdfProfile::Java };
+            assert_round_trip(&plaintext, 1, profile);
         }
     }
 
@@ -664,7 +943,7 @@ mod tests {
     fn rejects_wrong_key_and_ciphertext_tampering_before_output() {
         let fixture = test_archive(b"classified by policy");
         let mut archive = open_archive(fixture.reopen().unwrap()).unwrap();
-        let (manifest, _) = read_manifest(&mut archive).unwrap();
+        let (_, manifest, _) = read_manifest(&mut archive).unwrap();
         let integrity = manifest.encryption_information.integrity_information;
         let mut ciphertext = Vec::new();
         archive_entry(&mut archive, PAYLOAD, MAX_PAYLOAD)

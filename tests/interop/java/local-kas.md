@@ -45,9 +45,12 @@ set `server.host` to `127.0.0.1` and `server.port` to `18880`. Replace
 Leave the development keyring and `key_management: false` in place.
 
 Copy `service/cmd/keycloak_data.yaml` to `smoke-keycloak.yaml` and make the
-same URL replacements. Duplicate the `opentdf-sdk` client block. Change
-its `clientID` and `name` to `opentdf-denied`, keeping the audience mapper,
-service account settings, and `opentdf-standard` role.
+same URL replacements. Duplicate the `opentdf-sdk` client block for both `opentdf-denied` and
+`opentdf-shared-reader`. Change each copy's `clientID` and `name`, keeping
+the audience mapper, service account settings, and `opentdf-standard` role.
+In the scratch checkout's `service/internal/fixtures/policy_fixtures.yaml`,
+add `opentdf-shared-reader` to `subjectExternalValues` for
+`subject_condition_sdk_client` alongside `opentdf-sdk`.
 
 ```sh
 umask 077
@@ -85,9 +88,12 @@ Once `http://localhost:18880/healthz` reports `SERVING`, run the
 | `OTDF_CLIENT_ID` for denied open | `opentdf-denied` |
 | `OTDF_CLIENT_SECRET` | Corresponding client secret in `smoke-keycloak.yaml` |
 
-The policy fixture grants `create` and `read` for this attribute to
-`opentdf-sdk`. Both clients authenticate and can call KAS. Only
-`opentdf-sdk` matches the subject mapping.
+The updated policy fixture grants access to `opentdf-sdk` and
+`opentdf-shared-reader`. The remaining client can authenticate and call
+KAS, but has no matching subject mapping. For the [shared matrix](../README.md),
+obtain a token per client at
+`http://localhost:18888/auth/realms/opentdf/protocol/openid-connect/token`
+using the OAuth client credentials grant.
 
 Stop the platform with Ctrl-C, then remove this Compose project's containers
 and volumes from the same shell.

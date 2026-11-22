@@ -3,9 +3,9 @@
 Rust library for the Trusted Data Format (TDF), a format for packaging
 encrypted data with its access policy.
 
-Reads and writes the ZIP profile used by OpenTDF Java 0.19.1, with one RSA KAS,
-one policy attribute, and payloads up to 64 MiB. Supply a bearer token for the
-configured KAS. The input and output are files, and the destination must be new.
+Reads and writes two ZIP profiles, with one RSA KAS, one policy attribute,
+and payloads up to 64 MiB. Supply a bearer token for the configured KAS.
+The input and output are files, and the destination must be new.
 
 ## Use it in a local crate
 
@@ -23,8 +23,11 @@ cargo run --locked --manifest-path examples/embed/Cargo.toml
 ```
 
 Use `KasConfig::new(kas_origin, access_token)` to configure the trusted KAS.
-Call `create_tdf(input, output, &kas, attribute_fqn)` to encrypt, or
-`open_tdf(input, output, &kas)` to decrypt.
+Call `create_tdf(input, output, &kas, attribute_fqn)` for the ZIP profile used
+by OpenTDF Java 0.19.1. To write the profile that uses `manifest.json`,
+`payload.tdf_spec_version`, and raw-byte policy binding, call
+`create_tdf_with_profile(input, output, &kas, attribute_fqn, TdfProfile::Spec)`.
+Use `open_tdf(input, output, &kas)` to detect the profile and decrypt.
 
 ## Work on the SDK
 
