@@ -1,6 +1,8 @@
 use opentdf_rust_sdk::{
-    KasConfig, TdfOptions, TdfProfile, create_tdf, create_tdf_with_options,
-    create_tdf_with_profile, open_tdf, open_tdf_with_metadata,
+    AssertionConfig, AssertionKind, AssertionScope, AssertionState, AssertionStatement,
+    AssertionVerification, KasConfig, TdfOptions, TdfProfile, create_tdf,
+    create_tdf_with_assertions, create_tdf_with_options, create_tdf_with_profile, open_tdf,
+    open_tdf_with_assertions, open_tdf_with_metadata,
 };
 use std::{env, error::Error, fs};
 
@@ -50,6 +52,58 @@ fn main() -> Result<(), Box<dyn Error>> {
             if open_tdf_with_metadata(input, output, &kas)?.as_deref() != Some(expected.as_str()) {
                 return Err("recovered metadata differs from expected metadata".into());
             }
+        }
+        ("create-assertions" | "create-spec-assertions", [private]) => {
+            let private = fs::read(private)?;
+            let statement = |value| AssertionStatement {
+                format: "text/plain",
+                schema: "urn:opentdf:test:assertion",
+                value,
+            };
+            create_tdf_with_assertions(
+                input,
+                output,
+                &kas,
+                TdfOptions {
+                    attributes: &[&env::var("OTDF_ATTRIBUTE")?],
+                    metadata: None,
+                    profile: if command == "create-spec-assertions" {
+                        TdfProfile::Spec
+                    } else {
+                        TdfProfile::Java
+                    },
+                },
+                &[
+                    AssertionConfig {
+                        id: "tdf-binding",
+                        kind: AssertionKind::Handling,
+                        scope: AssertionScope::Payload,
+                        state: AssertionState::Unencrypted,
+                        statement: statement("tdf assertion"),
+                        signing_key_pem: None,
+                    },
+                    AssertionConfig {
+                        id: "publisher",
+                        kind: AssertionKind::Other,
+                        scope: AssertionScope::Payload,
+                        state: AssertionState::Unencrypted,
+                        statement: statement("publisher assertion"),
+                        signing_key_pem: Some(&private),
+                    },
+                ],
+            )?;
+        }
+        ("open-assertions", [public]) => {
+            let public = fs::read(public)?;
+            open_tdf_with_assertions(
+                input,
+                output,
+                &kas,
+                AssertionVerification {
+                    required_ids: &["tdf-binding", "publisher"],
+                    rs256_keys: &[("publisher", &public)],
+                },
+            )?;
         }
         _ => return Err("invalid command or arguments".into()),
     }

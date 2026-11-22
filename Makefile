@@ -8,6 +8,10 @@ check:
 	cargo build --locked
 	cargo run --locked --manifest-path examples/embed/Cargo.toml
 
+.PHONY: test-conformance
+test-conformance:
+	cargo test --locked shared_zip_profile_conformance
+
 package:
 	cargo package --locked
 

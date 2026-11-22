@@ -9,6 +9,8 @@ struct Corpus {
     plaintext: String,
     encrypted_payload: String,
     manifests: BTreeMap<String, Value>,
+    known_assertions: BTreeMap<String, Value>,
+    assertion_public_keys: BTreeMap<String, String>,
     cases: Vec<Case>,
 }
 
@@ -24,6 +26,12 @@ struct Case {
     set: BTreeMap<String, Value>,
     #[serde(default)]
     remove: Vec<String>,
+    #[serde(default)]
+    assertions: Vec<String>,
+    #[serde(default)]
+    required_assertions: Vec<String>,
+    #[serde(default)]
+    assertion_keys: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -34,7 +42,22 @@ enum Expectation {
     RejectAfterKey,
 }
 
-fn write_case(file: &Path, profile: &str, case: &Case, mut manifest: Value, mut payload: Vec<u8>) {
+fn write_case(
+    file: &Path,
+    profile: &str,
+    case: &Case,
+    mut manifest: Value,
+    mut payload: Vec<u8>,
+    known_assertions: &BTreeMap<String, Value>,
+) {
+    if !case.assertions.is_empty() {
+        manifest["assertions"] = Value::Array(
+            case.assertions
+                .iter()
+                .map(|name| known_assertions[name].clone())
+                .collect(),
+        );
+    }
     for (pointer, value) in &case.set {
         let (parent, field) = pointer.rsplit_once('/').unwrap();
         manifest.pointer_mut(parent).unwrap()[field] = value.clone();
@@ -120,7 +143,7 @@ fn write_case(file: &Path, profile: &str, case: &Case, mut manifest: Value, mut 
 #[test]
 fn shared_zip_profile_conformance() {
     let corpus: Corpus =
-        serde_json::from_str(include_str!("../../tests/vectors/zip-profile-v1.json")).unwrap();
+        serde_json::from_str(include_str!("../vectors/zip-profile-v1.json")).unwrap();
     let key: [u8; 32] = STANDARD.decode(corpus.key).unwrap().try_into().unwrap();
     let plaintext = STANDARD.decode(corpus.plaintext).unwrap();
     let payload = STANDARD.decode(corpus.encrypted_payload).unwrap();
@@ -135,12 +158,34 @@ fn shared_zip_profile_conformance() {
             fs::create_dir_all(&directory).unwrap();
             let input = directory.join("input.tdf");
             let output = directory.join("restored.bin");
-            write_case(&input, profile, case, manifest.clone(), payload.clone());
+            write_case(
+                &input,
+                profile,
+                case,
+                manifest.clone(),
+                payload.clone(),
+                &corpus.known_assertions,
+            );
+            let required_ids: Vec<_> = case
+                .required_assertions
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let rs256_keys: Vec<_> = case
+                .assertion_keys
+                .iter()
+                .map(|(id, key)| (id.as_str(), corpus.assertion_public_keys[key].as_bytes()))
+                .collect();
+            let verification = AssertionVerification {
+                required_ids: &required_ids,
+                rs256_keys: &rs256_keys,
+            };
             let mut called = false;
-            let result = open_tdf_with_rewrap(&input, &output, &corpus.kas_url, |_, _| {
-                called = true;
-                Ok(Zeroizing::new(key))
-            });
+            let result =
+                open_tdf_with_rewrap(&input, &output, &corpus.kas_url, verification, |_, _| {
+                    called = true;
+                    Ok(Zeroizing::new(key))
+                });
             match case.expect {
                 Expectation::Accept => {
                     assert!(result.is_ok() && called, "{name}: {result:?}");

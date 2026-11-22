@@ -5,7 +5,9 @@ mod tdf;
 
 pub use kas::KasConfig;
 pub use tdf::{
-    TdfOptions, TdfProfile, create_tdf, create_tdf_with_options, create_tdf_with_profile, open_tdf,
+    AssertionConfig, AssertionKind, AssertionScope, AssertionState, AssertionStatement,
+    AssertionVerification, TdfOptions, TdfProfile, create_tdf, create_tdf_with_assertions,
+    create_tdf_with_options, create_tdf_with_profile, open_tdf, open_tdf_with_assertions,
     open_tdf_with_metadata,
 };
 

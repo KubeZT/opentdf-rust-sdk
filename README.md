@@ -39,6 +39,11 @@ For multiple attributes or encrypted UTF-8 metadata, call
 `TdfOptions { attributes, metadata, profile }`.
 `open_tdf_with_metadata(input, output, &kas)` also returns the metadata.
 
+Pass `AssertionConfig` entries to `create_tdf_with_assertions` to sign
+assertions. Omit the signing key to use the TDF's key with HS256, or pass
+a private RSA PEM for RS256. Use `open_tdf_with_assertions` to require
+assertion IDs and supply trusted RS256 public keys by ID.
+
 For a KAS that serves archives issued under another trusted origin, use
 `KasConfig::new(kas_endpoint, access_token)?.with_manifest_origin(archive_origin)?`.
 The service at `kas_endpoint` must hold the appropriate KAS key and enforce

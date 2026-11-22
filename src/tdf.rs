@@ -24,6 +24,12 @@ use zip::{
     write::SimpleFileOptions,
 };
 
+mod assertion;
+pub use assertion::{
+    AssertionConfig, AssertionKind, AssertionScope, AssertionState, AssertionStatement,
+    AssertionVerification,
+};
+
 const JAVA_MANIFEST: &str = "0.manifest.json";
 const SPEC_MANIFEST: &str = "manifest.json";
 const PAYLOAD: &str = "0.payload";
@@ -84,7 +90,7 @@ struct Manifest {
     encryption_information: EncryptionInformation,
     payload: Payload,
     #[serde(default)]
-    assertions: [serde_json::Value; 0],
+    assertions: Vec<assertion::Assertion>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -255,6 +261,18 @@ pub fn create_tdf_with_options(
     kas: &KasConfig,
     options: TdfOptions<'_>,
 ) -> Result<(), Error> {
+    create_tdf_with_assertions(input, output, kas, options, &[])
+}
+
+/// Encrypts a file and signs the supplied assertions over its payload integrity tags.
+/// The destination must not exist.
+pub fn create_tdf_with_assertions(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    kas: &KasConfig,
+    options: TdfOptions<'_>,
+    assertions: &[AssertionConfig<'_>],
+) -> Result<(), Error> {
     let TdfOptions {
         attributes,
         metadata,
@@ -300,9 +318,10 @@ pub fn create_tdf_with_options(
     let mut dek = Zeroizing::new([0_u8; 32]);
     rand_bytes(dek.as_mut())?;
     let encrypted_metadata = encrypt_metadata(metadata, &dek)?;
-    if (policy.len() + encrypted_metadata.len()) as u64 > MAX_MANIFEST {
-        return Err(Error::Limit("manifest size"));
-    }
+    let budget = (MAX_MANIFEST as usize)
+        .checked_sub(policy.len() + encrypted_metadata.len())
+        .ok_or(Error::Limit("manifest size"))?;
+    let assertions = assertion::prepare(assertions, budget)?;
     let (kid, public_key) = kas.public_key()?;
     let access = KeyAccess {
         r#type: "wrapped".into(),
@@ -320,13 +339,13 @@ pub fn create_tdf_with_options(
     };
     let mut temporary = temporary_output(output)?;
     write_archive(
-        &mut input,
-        input_len,
+        (&mut input, input_len),
         temporary.as_file_mut(),
         &dek,
         policy,
         access,
         profile,
+        assertions,
     )?;
     publish(temporary, output)
 }
@@ -348,10 +367,23 @@ pub fn open_tdf_with_metadata(
     output: impl AsRef<Path>,
     kas: &KasConfig,
 ) -> Result<Option<String>, Error> {
+    open_tdf_with_assertions(input, output, kas, AssertionVerification::default())
+}
+
+/// Opens a TDF, verifies every assertion, and returns the metadata if present.
+/// An RS256 assertion requires a caller-supplied key for its ID. Use `required_ids`
+/// for assertions that must be present. Any failure leaves the destination unpublished.
+pub fn open_tdf_with_assertions(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    kas: &KasConfig,
+    verification: AssertionVerification<'_>,
+) -> Result<Option<String>, Error> {
     open_tdf_with_rewrap(
         input.as_ref(),
         output.as_ref(),
         kas.manifest_origin(),
+        verification,
         |policy, access| kas.rewrap(policy, access),
     )
 }
@@ -360,6 +392,7 @@ fn open_tdf_with_rewrap(
     input: &Path,
     output: &Path,
     manifest_origin: &str,
+    verification: AssertionVerification<'_>,
     rewrap: impl FnOnce(&str, &KeyAccess) -> Result<Zeroizing<[u8; 32]>, Error>,
 ) -> Result<Option<String>, Error> {
     let mut archive = open_archive(open_input(input)?)?;
@@ -377,6 +410,7 @@ fn open_tdf_with_rewrap(
     }
     ensure_new_output(output)?;
 
+    let assertion_keys = assertion::check_requirements(&manifest.assertions, verification)?;
     let encrypted_metadata = decode_metadata(&access.encrypted_metadata)?;
     let dek = rewrap(&enc.policy, &access)?;
     let expected = policy_hash(profile, &dek, &enc.policy)?;
@@ -385,6 +419,8 @@ fn open_tdf_with_rewrap(
     {
         return Err(Error::Invalid("policy binding mismatch"));
     }
+    let tags = authenticate_payload_tags(&dek, &enc.integrity_information)?;
+    assertion::verify(manifest.assertions, &assertion_keys, &dek, &tags)?;
     let metadata_iv = encrypted_metadata.as_deref().map(|data| &data[..IV_SIZE]);
     let metadata = encrypted_metadata
         .as_deref()
@@ -399,19 +435,20 @@ fn open_tdf_with_rewrap(
         &dek,
         &enc.integrity_information,
         metadata_iv,
+        &tags,
     )?;
     publish(temporary, output)?;
     Ok(metadata)
 }
 
 fn write_archive(
-    input: &mut impl Read,
-    input_len: u64,
+    (input, input_len): (&mut impl Read, u64),
     output: &mut File,
     dek: &[u8; 32],
     policy: String,
     access: KeyAccess,
     profile: TdfProfile,
+    assertions: Vec<assertion::PendingAssertion>,
 ) -> Result<(), Error> {
     let mut zip = ZipWriter::new(output);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
@@ -457,6 +494,9 @@ fn write_archive(
         });
     }
     require_eof(input, "plaintext grew during encryption")?;
+    let assertion_budget =
+        (MAX_MANIFEST as usize).saturating_sub(policy.len() + access.encrypted_metadata.len());
+    let assertions = assertion::sign(assertions, dek, &aggregate, assertion_budget)?;
     let manifest = Manifest {
         schema_version: (profile == TdfProfile::Java).then(|| PROFILE_VERSION.into()),
         encryption_information: EncryptionInformation {
@@ -487,7 +527,7 @@ fn write_archive(
             is_encrypted: true,
             spec_version: (profile == TdfProfile::Spec).then(|| PROFILE_VERSION.into()),
         },
-        assertions: [],
+        assertions,
     };
     let manifest = serde_json::to_vec(&manifest).map_err(|_| Error::Invalid("manifest write"))?;
     if manifest.len() as u64 > MAX_MANIFEST {
@@ -842,13 +882,10 @@ fn decrypt_metadata(encrypted: &[u8], dek: &[u8; 32]) -> Result<String, Error> {
         .map_err(|_| Error::Invalid("metadata is not UTF-8"))
 }
 
-fn decrypt_payload(
-    mut payload: impl Read,
-    output: &mut impl Write,
+fn authenticate_payload_tags(
     dek: &[u8; 32],
     info: &IntegrityInformation,
-    metadata_iv: Option<&[u8]>,
-) -> Result<(), Error> {
+) -> Result<Vec<u8>, Error> {
     let tags = info
         .segments
         .iter()
@@ -859,6 +896,17 @@ fn decrypt_payload(
     if !memcmp::eq(&sig, &hmac(dek, &tags)?) {
         return Err(Error::Invalid("root signature mismatch"));
     }
+    Ok(tags)
+}
+
+fn decrypt_payload(
+    mut payload: impl Read,
+    output: &mut impl Write,
+    dek: &[u8; 32],
+    info: &IntegrityInformation,
+    metadata_iv: Option<&[u8]>,
+    tags: &[u8],
+) -> Result<(), Error> {
     let mut segment_data = vec![0; info.encrypted_segment_size_default];
     for (segment, tag) in info.segments.iter().zip(tags.as_chunks::<TAG_SIZE>().0) {
         let size = segment
@@ -957,19 +1005,23 @@ fn hmac(key: &[u8], data: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(signer.sign_to_vec()?)
 }
 
-fn policy_hash(profile: TdfProfile, key: &[u8; 32], policy: &str) -> Result<String, Error> {
+fn hex_encode(digest: &[u8]) -> String {
     use std::fmt::Write as _;
 
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        write!(hex, "{byte:02x}").expect("String writes cannot fail");
+    }
+    hex
+}
+
+fn policy_hash(profile: TdfProfile, key: &[u8; 32], policy: &str) -> Result<String, Error> {
     let digest = hmac(key, policy.as_bytes())?;
     if profile == TdfProfile::Spec {
         return Ok(STANDARD.encode(digest));
     }
     // The Java writer uses Base64 over the lower-case hexadecimal digest.
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        write!(hex, "{byte:02x}").expect("String writes cannot fail");
-    }
-    Ok(STANDARD.encode(hex))
+    Ok(STANDARD.encode(hex_encode(&digest)))
 }
 
 fn decode_fixed(value: &str, size: usize) -> Result<Vec<u8>, Error> {
@@ -987,6 +1039,7 @@ fn zip_error(_: zip::result::ZipError) -> Error {
 }
 
 #[cfg(test)]
+#[path = "../tests/conformance/zip_profiles.rs"]
 mod conformance;
 
 #[cfg(test)]
@@ -1003,12 +1056,21 @@ mod tests {
     }
 
     fn test_profile_archive(plaintext: &[u8], profile: TdfProfile) -> NamedTempFile {
+        test_signed_archive(plaintext, profile, &[])
+    }
+
+    fn test_signed_archive(
+        plaintext: &[u8],
+        profile: TdfProfile,
+        assertions: &[AssertionConfig<'_>],
+    ) -> NamedTempFile {
         let mut archive = NamedTempFile::new().unwrap();
         write_test_archive(
             &mut &*plaintext,
             plaintext.len() as u64,
             archive.as_file_mut(),
             profile,
+            assertions,
         )
         .unwrap();
         archive
@@ -1019,6 +1081,7 @@ mod tests {
         input_len: u64,
         output: &mut File,
         profile: TdfProfile,
+        assertions: &[AssertionConfig<'_>],
     ) -> Result<(), Error> {
         let policy = STANDARD.encode(
             serde_json::to_vec(&Policy {
@@ -1050,7 +1113,15 @@ mod tests {
             sid: String::new(),
             schema_version: "1.0".into(),
         };
-        write_archive(plaintext, input_len, output, KEY, policy, access, profile)
+        write_archive(
+            (plaintext, input_len),
+            output,
+            KEY,
+            policy,
+            access,
+            profile,
+            assertion::prepare(assertions, MAX_MANIFEST as usize)?,
+        )
     }
 
     fn assert_round_trip(plaintext: &[u8], segment_count: usize, profile: TdfProfile) {
@@ -1066,8 +1137,121 @@ mod tests {
         );
         let member = archive_entry(&mut archive, PAYLOAD, MAX_PAYLOAD).unwrap();
         let mut opened = Vec::new();
-        decrypt_payload(member, &mut opened, KEY, &integrity, None).unwrap();
+        let tags = authenticate_payload_tags(KEY, &integrity).unwrap();
+        decrypt_payload(member, &mut opened, KEY, &integrity, None, &tags).unwrap();
         assert_eq!(opened, plaintext);
+    }
+
+    fn test_assertion<'a>(id: &'a str, key: Option<&'a [u8]>) -> AssertionConfig<'a> {
+        AssertionConfig {
+            id,
+            kind: AssertionKind::Other,
+            scope: AssertionScope::Tdo,
+            state: AssertionState::Unencrypted,
+            statement: AssertionStatement {
+                format: "string",
+                schema: "urn:test:assertions:1",
+                value: "Résumé \"signed\"\n雪",
+            },
+            signing_key_pem: key,
+        }
+    }
+
+    #[test]
+    fn verifies_both_assertion_algorithms_and_requires_caller_rsa_key() {
+        let key = PKey::from_rsa(openssl::rsa::Rsa::generate(2048).unwrap()).unwrap();
+        let private = key.private_key_to_pem_pkcs8().unwrap();
+        let public = key.public_key_to_pem().unwrap();
+        let wrong_key = openssl::rsa::Rsa::generate(2048)
+            .unwrap()
+            .public_key_to_pem()
+            .unwrap();
+        let configs = [
+            test_assertion("bound", None),
+            test_assertion("issuer", Some(&private)),
+        ];
+        for profile in [TdfProfile::Java, TdfProfile::Spec] {
+            let fixture = test_signed_archive(b"payload", profile, &configs);
+            let directory = tempfile::tempdir().unwrap();
+            let output = directory.path().join("output.bin");
+            let wrong_keys = [("issuer", wrong_key.as_slice())];
+            let keys = [("issuer", public.as_slice())];
+            let open = |keys| {
+                open_tdf_with_rewrap(
+                    fixture.path(),
+                    &output,
+                    KAS,
+                    AssertionVerification {
+                        required_ids: &["bound", "issuer"],
+                        rs256_keys: keys,
+                    },
+                    |_, _| Ok(Zeroizing::new(*KEY)),
+                )
+            };
+            assert!(matches!(
+                open(&[]),
+                Err(Error::Invalid(
+                    "assertion algorithm does not match the configured key"
+                ))
+            ));
+            assert!(matches!(
+                open(&wrong_keys),
+                Err(Error::Invalid("assertion signature verification failed"))
+            ));
+            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+            assert!(open(&keys).is_ok());
+            assert_eq!(std::fs::read(output).unwrap(), b"payload");
+        }
+    }
+
+    #[test]
+    fn rejects_missing_required_assertion_before_rewrap() {
+        let fixture = test_archive(b"payload");
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("output.bin");
+        let result = open_tdf_with_rewrap(
+            fixture.path(),
+            &output,
+            KAS,
+            AssertionVerification {
+                required_ids: &["required"],
+                ..Default::default()
+            },
+            |_, _| panic!("rewrap attempted before verifying assertion requirements"),
+        );
+        assert!(matches!(
+            result,
+            Err(Error::Invalid("required assertion is missing"))
+        ));
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn rsa_pin_rejects_replacement_with_valid_hs256_assertion() {
+        let fixture = test_signed_archive(
+            b"payload",
+            TdfProfile::Spec,
+            &[test_assertion("issuer", None)],
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("output.bin");
+        let result = open_tdf_with_rewrap(
+            fixture.path(),
+            &output,
+            KAS,
+            AssertionVerification {
+                required_ids: &["issuer"],
+                rs256_keys: &[("issuer", b"unused public key")],
+            },
+            |_, _| Ok(Zeroizing::new(*KEY)),
+        );
+        assert!(matches!(
+            result,
+            Err(Error::Invalid(
+                "assertion algorithm does not match the configured key"
+            ))
+        ));
+        assert!(!output.exists());
     }
 
     #[test]
@@ -1112,7 +1296,7 @@ mod tests {
         let mut output = NamedTempFile::new().unwrap();
         let data = b"payload";
         assert!(matches!(
-            write_test_archive(&mut data.as_slice(), 8, output.as_file_mut(), TdfProfile::Spec),
+            write_test_archive(&mut data.as_slice(), 8, output.as_file_mut(), TdfProfile::Spec, &[]),
             Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof
         ));
         assert!(matches!(
@@ -1120,7 +1304,8 @@ mod tests {
                 &mut data.as_slice(),
                 6,
                 output.as_file_mut(),
-                TdfProfile::Java
+                TdfProfile::Java,
+                &[]
             ),
             Err(Error::Invalid("plaintext grew during encryption"))
         ));
@@ -1218,14 +1403,9 @@ mod tests {
         assert_eq!(profile, TdfProfile::Spec);
         let payload = archive_entry(&mut archive, &manifest.payload.url, MAX_PAYLOAD).unwrap();
         let mut opened = Vec::new();
-        decrypt_payload(
-            payload,
-            &mut opened,
-            KEY,
-            &manifest.encryption_information.integrity_information,
-            None,
-        )
-        .unwrap();
+        let info = &manifest.encryption_information.integrity_information;
+        let tags = authenticate_payload_tags(KEY, info).unwrap();
+        decrypt_payload(payload, &mut opened, KEY, info, None, &tags).unwrap();
         assert_eq!(opened, b"payload");
     }
 
@@ -1278,9 +1458,13 @@ mod tests {
         });
         let directory = tempfile::tempdir().unwrap();
         let output = directory.path().join("output");
-        let opened = open_tdf_with_rewrap(fixture.path(), &output, KAS, |_, _| {
-            Ok(Zeroizing::new(*KEY))
-        })
+        let opened = open_tdf_with_rewrap(
+            fixture.path(),
+            &output,
+            KAS,
+            AssertionVerification::default(),
+            |_, _| Ok(Zeroizing::new(*KEY)),
+        )
         .unwrap();
         assert_eq!(opened.as_deref(), Some(text));
         assert_eq!(std::fs::read(output).unwrap(), b"payload");
@@ -1304,9 +1488,13 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let output = directory.path().join("output");
             assert!(matches!(
-                open_tdf_with_rewrap(fixture.path(), &output, KAS, |_, _| {
-                    panic!("rewrap attempted with invalid policy attributes")
-                }),
+                open_tdf_with_rewrap(
+                    fixture.path(),
+                    &output,
+                    KAS,
+                    AssertionVerification::default(),
+                    |_, _| { panic!("rewrap attempted with invalid policy attributes") }
+                ),
                 Err(Error::Invalid("invalid policy attributes"))
             ));
             assert!(!output.exists());
@@ -1329,9 +1517,13 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let output = directory.path().join("output");
         assert!(matches!(
-            open_tdf_with_rewrap(fixture.path(), &output, KAS, |_, _| Ok(Zeroizing::new(
-                *KEY
-            ))),
+            open_tdf_with_rewrap(
+                fixture.path(),
+                &output,
+                KAS,
+                AssertionVerification::default(),
+                |_, _| Ok(Zeroizing::new(*KEY))
+            ),
             Err(Error::Invalid("metadata authentication failed"))
         ));
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
@@ -1351,9 +1543,13 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let output = directory.path().join("output");
         assert!(matches!(
-            open_tdf_with_rewrap(fixture.path(), &output, KAS, |_, _| Ok(Zeroizing::new(
-                *KEY
-            ))),
+            open_tdf_with_rewrap(
+                fixture.path(),
+                &output,
+                KAS,
+                AssertionVerification::default(),
+                |_, _| Ok(Zeroizing::new(*KEY))
+            ),
             Err(Error::Invalid("metadata IV matches a payload IV"))
         ));
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
@@ -1439,17 +1635,27 @@ mod tests {
         let output = workspace.path().join("output.bin");
         let existing = b"existing output";
         std::fs::write(&output, existing).unwrap();
-        let result = open_tdf_with_rewrap(fixture.path(), &output, KAS, |_, _| {
-            panic!("rewrap attempted with an existing destination")
-        });
+        let result = open_tdf_with_rewrap(
+            fixture.path(),
+            &output,
+            KAS,
+            AssertionVerification::default(),
+            |_, _| panic!("rewrap attempted with an existing destination"),
+        );
         assert!(
             matches!(result, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists)
         );
         std::fs::remove_file(&output).unwrap();
-        let result = open_tdf_with_rewrap(fixture.path(), &output, KAS, |_, _| {
-            std::fs::write(&output, existing).unwrap();
-            Ok(Zeroizing::new(*KEY))
-        });
+        let result = open_tdf_with_rewrap(
+            fixture.path(),
+            &output,
+            KAS,
+            AssertionVerification::default(),
+            |_, _| {
+                std::fs::write(&output, existing).unwrap();
+                Ok(Zeroizing::new(*KEY))
+            },
+        );
         assert!(
             matches!(result, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists)
         );
@@ -1520,12 +1726,13 @@ mod tests {
             .unwrap();
         let mut output = Vec::new();
         assert!(matches!(
-            decrypt_payload(&ciphertext[..], &mut output, &[8; 32], &integrity, None),
+            authenticate_payload_tags(&[8; 32], &integrity),
             Err(Error::Invalid("root signature mismatch"))
         ));
         ciphertext[IV_SIZE] ^= 1;
+        let tags = authenticate_payload_tags(KEY, &integrity).unwrap();
         assert!(matches!(
-            decrypt_payload(&ciphertext[..], &mut output, KEY, &integrity, None),
+            decrypt_payload(&ciphertext[..], &mut output, KEY, &integrity, None, &tags),
             Err(Error::Invalid("segment authentication failed"))
         ));
         assert!(output.is_empty());
@@ -1558,9 +1765,13 @@ mod tests {
             .with_manifest_origin("https://kas.example.com:443")
             .unwrap();
         assert!(matches!(
-            open_tdf_with_rewrap(archive.path(), &output, kas.manifest_origin(), |_, _| {
-                panic!("rewrap attempted with an untrusted archive origin")
-            }),
+            open_tdf_with_rewrap(
+                archive.path(),
+                &output,
+                kas.manifest_origin(),
+                AssertionVerification::default(),
+                |_, _| { panic!("rewrap attempted with an untrusted archive origin") }
+            ),
             Err(Error::Invalid(
                 "KAS origin does not match configured origin"
             ))
@@ -1571,6 +1782,7 @@ mod tests {
             archive.path(),
             &output,
             kas.manifest_origin(),
+            AssertionVerification::default(),
             |_, access| {
                 assert_eq!(access.url, KAS);
                 Ok(Zeroizing::new(*KEY))
