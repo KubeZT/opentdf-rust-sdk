@@ -269,11 +269,25 @@ pub fn open_tdf(
     output: impl AsRef<Path>,
     kas: &KasConfig,
 ) -> Result<(), Error> {
+    open_tdf_with_rewrap(
+        input.as_ref(),
+        output.as_ref(),
+        kas.origin(),
+        |policy, access| kas.rewrap(policy, access),
+    )
+}
+
+fn open_tdf_with_rewrap(
+    input: &Path,
+    output: &Path,
+    kas_origin: &str,
+    rewrap: impl FnOnce(&str, &KeyAccess) -> Result<Zeroizing<[u8; 32]>, Error>,
+) -> Result<(), Error> {
     let mut archive = open_archive(File::open(input)?)?;
     let (profile, manifest, expected_size) = read_manifest(&mut archive)?;
     let enc = manifest.encryption_information;
     let [access] = enc.key_access;
-    if access.url != kas.origin() {
+    if access.url != kas_origin {
         return Err(Error::Invalid(
             "KAS origin does not match configured origin",
         ));
@@ -283,7 +297,7 @@ pub fn open_tdf(
         return Err(Error::Invalid("payload length mismatch"));
     }
 
-    let dek = kas.rewrap(&enc.policy, &access)?;
+    let dek = rewrap(&enc.policy, &access)?;
     let expected = policy_hash(profile, &dek, &enc.policy)?;
     if access.policy_binding.hash.len() != expected.len()
         || !memcmp::eq(access.policy_binding.hash.as_bytes(), expected.as_bytes())
@@ -291,7 +305,6 @@ pub fn open_tdf(
         return Err(Error::Invalid("policy binding mismatch"));
     }
 
-    let output = output.as_ref();
     let mut temporary = temporary_output(output)?;
     decrypt_payload(
         payload,
@@ -744,6 +757,9 @@ fn decode_fixed(value: &str, size: usize) -> Result<Vec<u8>, Error> {
 fn zip_error(_: zip::result::ZipError) -> Error {
     Error::Invalid("ZIP structure")
 }
+
+#[cfg(test)]
+mod conformance;
 
 #[cfg(test)]
 mod tests {

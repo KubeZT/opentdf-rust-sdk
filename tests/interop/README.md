@@ -1,24 +1,33 @@
 # Interoperability
 
-The [Java driver](java/README.md) and [Go driver](go/README.md) use pinned
-upstream SDKs. Start the platform and provision test identities with the
-[local KAS setup](java/local-kas.md).
+Run the matrix from either checkout with `make test-e2e`. It starts a
+local OpenTDF Platform, Keycloak, and PostgreSQL, provisions test identities,
+and tears down the stack afterward. The entry point selects the E2E
+test in Cargo or pytest. The regular local suite runs without Docker. The test uses an external Cargo crate
+that depends on the built Rust package and installs the Python wheel in a
+clean virtual environment. Java and Go use the released upstream SDKs.
 
-Set the Java driver's environment variables, activate a virtual environment
-with the Python SDK installed, and supply these three Keycloak access tokens.
-Each token must be issued for the local Platform.
-
-| Variable | Client |
-| --- | --- |
-| `OTDF_ACCESS_TOKEN` | `opentdf-sdk` |
-| `OTDF_SHARED_ACCESS_TOKEN` | `opentdf-shared-reader` |
-| `OTDF_DENIED_ACCESS_TOKEN` | `opentdf-denied` |
+You'll need Docker Compose, OpenSSL, Go 1.26.10, JDK 17, Maven, Rust, and a
+Python virtual environment with the Python SDK's `requirements-dev.txt`
+installed. The first run can download toolchain dependencies and images.
+The checkouts default to sibling directories. Set `PYTHON_SDK` in the Rust
+checkout or `RUST_SDK` in the Python checkout to override their locations.
 
 ```sh
-sh tests/interop/matrix.sh /path/to/opentdf-python-sdk
+make test-e2e PYTHON=/path/to/venv/bin/python
 ```
 
-The matrix compares a two-segment payload across both ZIP profiles and the
-peers that read them. It also checks shared KAS access and verifies failed
-reads leave the destination absent. See [two-site acceptance cases](federation.md)
-for the federation tests.
+The matrix exercises Java and Go in both directions with each native SDK,
+Rust ↔ Python, and round trips within each SDK. Java uses the legacy ZIP
+layout. Go reads both tested layouts. Each run also checks shared-KAS
+authorization, failed reads, and empty native payloads. It also verifies
+that the shared harness and [conformance corpus](../conformance/README.md)
+match across checkouts.
+
+To reuse a trusted checkout of the pinned release, set
+`OTDF_TEST_PLATFORM_SOURCE`. Set `OTDF_TEST_PLATFORM_BINARY` as well to
+reuse an existing build. The runner still provisions a fresh test stack.
+
+For a pre-provisioned platform, use the [manual KAS setup](java/local-kas.md)
+and run `sh tests/interop/matrix.sh` directly. The [federation cases](federation.md) define what
+the next milestone must prove with independent sites.

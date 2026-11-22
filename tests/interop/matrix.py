@@ -1,47 +1,25 @@
 from __future__ import annotations
 
+import argparse
 import base64
+import copy
 import json
 import os
 import socket
 import subprocess
-import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 from zipfile import ZipFile
 
-ROOT = Path(__file__).resolve().parents[2]
+from consumers import packaged_commands
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
 JAVA_MANIFEST = "0.manifest.json"
 SPEC_MANIFEST = "manifest.json"
 PAYLOAD = "0.payload"
-
-
-def command(peer: str, python_root: Path, work: Path) -> list[str]:
-    if peer == "rust":
-        return [
-            "cargo",
-            "run",
-            "--quiet",
-            "--locked",
-            "--manifest-path",
-            str(ROOT / "Cargo.toml"),
-            "--example",
-            "tdf_driver",
-            "--",
-        ]
-    if peer == "python":
-        return [sys.executable, str(python_root / "tests/interop/tdf_driver.py")]
-    if peer == "go":
-        return [str(work / "go-driver")]
-    return [
-        "mvn",
-        "-q",
-        "-f",
-        str(ROOT / "tests/interop/java/pom.xml"),
-        "compile",
-        "exec:java",
-    ]
 
 
 def invoke(
@@ -52,22 +30,31 @@ def invoke(
     output: Path,
     *,
     expected_error: str | None = None,
+    unchanged: bytes | None = None,
     **environment: str,
 ) -> None:
     args = [operation, str(source), str(output)]
     if peer == "java":
         args = [f"-Dexec.args={operation} '{source}' '{output}'"]
+        if operation == "open":
+            driver = [*driver[:-2], "exec:java"]
     result = subprocess.run(
         driver + args,
         env=os.environ | environment,
         check=False,
         capture_output=expected_error is not None,
         text=True,
+        timeout=180,
     )
     if expected_error is None:
         result.check_returncode()
         return
-    if result.returncode == 0 or output.exists() or expected_error not in result.stderr:
+    output_ok = (
+        not output.exists()
+        if unchanged is None
+        else output.exists() and output.read_bytes() == unchanged
+    )
+    if result.returncode == 0 or not output_ok or expected_error not in result.stderr:
         raise RuntimeError(f"{peer} did not reject {source.name} as expected")
 
 
@@ -116,6 +103,20 @@ def rejection_cases(
     multiple_grants = write_archive(work / "multiple-grants.tdf", manifest, payload)
     key_access.pop()
 
+    binding_manifest = copy.deepcopy(manifest)
+    binding = binding_manifest["encryptionInformation"]["keyAccess"][0]["policyBinding"]
+    binding["hash"] = base64.b64encode(bytes(32)).decode("ascii")
+    altered_binding = write_archive(
+        work / "altered-binding.tdf", binding_manifest, payload
+    )
+
+    root_manifest = copy.deepcopy(manifest)
+    root = root_manifest["encryptionInformation"]["integrityInformation"][
+        "rootSignature"
+    ]
+    root["sig"] = base64.b64encode(bytes(32)).decode("ascii")
+    altered_root = write_archive(work / "altered-root.tdf", root_manifest, payload)
+
     manifest["payload"]["url"] = "test-payload.bin"
     renamed = write_archive(
         work / "referenced.tdf", manifest, payload, payload_name="test-payload.bin"
@@ -131,11 +132,23 @@ def rejection_cases(
         for peer, errors in (
             (
                 "rust",
-                ("Invalid", "Authentication", "PermissionDenied", "transport error"),
+                (
+                    "Invalid",
+                    "Authentication",
+                    "PermissionDenied",
+                    "transport error",
+                    "Error:",
+                ),
             ),
             (
                 "python",
-                ("TDF error:", "HTTP 401", "KAS denied access", "could not be reached"),
+                (
+                    "TDF error:",
+                    "HTTP 401",
+                    "KAS denied access",
+                    "could not be reached",
+                    "TDF error:",
+                ),
             ),
         ):
             driver = commands[peer]
@@ -152,7 +165,45 @@ def rejection_cases(
                     work / "rejected.bin",
                     expected_error=errors[0],
                 )
-            for path in (legacy, spec):
+            invoke(
+                peer,
+                driver,
+                "open",
+                altered_root,
+                work / "root.bin",
+                expected_error=errors[0],
+            )
+            invoke(
+                peer,
+                driver,
+                "open",
+                altered_binding,
+                work / "binding.bin",
+                expected_error=errors[4],
+            )
+            existing = work / f"{peer}-existing.bin"
+            sentinel = b"existing destination"
+            existing.write_bytes(sentinel)
+            collision = "AlreadyExists" if peer == "rust" else "FileExistsError"
+            for path, create in ((legacy, "create"), (spec, "create-spec")):
+                invoke(
+                    peer,
+                    driver,
+                    "open",
+                    path,
+                    existing,
+                    expected_error=collision,
+                    unchanged=sentinel,
+                )
+                invoke(
+                    peer,
+                    driver,
+                    create,
+                    work / "input.bin",
+                    existing,
+                    expected_error=collision,
+                    unchanged=sentinel,
+                )
                 shared_output = work / f"{peer}-{path.stem}-shared.bin"
                 invoke(
                     peer,
@@ -197,10 +248,68 @@ def rejection_cases(
             )
 
 
+def empty_round_trips(work: Path, commands: dict[str, list[str]]) -> None:
+    source = work / "empty.bin"
+    source.touch()
+    for writer in ("rust", "python"):
+        for profile, operation in (("legacy", "create"), ("spec", "create-spec")):
+            artifact = work / f"{writer}-{profile}-empty.tdf"
+            invoke(writer, commands[writer], operation, source, artifact)
+            for reader in ("rust", "python"):
+                output = work / f"{artifact.stem}-to-{reader}.bin"
+                invoke(reader, commands[reader], "open", artifact, output)
+                if output.read_bytes() != b"":
+                    raise ValueError(f"{reader} returned bytes for an empty input")
+                print(f"{artifact.stem} → {reader} passed", flush=True)
+
+
+def check_shared_harness(rust_root: Path, python_root: Path) -> None:
+    shared = (
+        "tests/interop/README.md",
+        "tests/interop/consumers.py",
+        "tests/interop/matrix.py",
+        "tests/interop/matrix.sh",
+        "tests/interop/with_platform.py",
+        "tests/interop/go/README.md",
+        "tests/interop/go/go.mod",
+        "tests/interop/go/go.sum",
+        "tests/interop/go/main.go",
+        "tests/interop/java/README.md",
+        "tests/interop/java/local-kas.md",
+        "tests/interop/java/pom.xml",
+        "tests/interop/java/src/main/java/TdfDriver.java",
+        "tests/interop/federation.md",
+        "tests/conformance/README.md",
+        "tests/vectors/zip-profile-v1.json",
+    )
+    for path in shared:
+        if (rust_root / path).read_bytes() != (python_root / path).read_bytes():
+            raise ValueError(f"shared test harness differs between SDKs: {path}")
+
+
 def main() -> None:
-    python_root = Path(
-        sys.argv[1] if len(sys.argv) > 1 else ROOT.parent / "opentdf-python-sdk"
-    ).resolve()
+    parser = argparse.ArgumentParser(
+        description="Run the packaged SDK interoperability matrix."
+    )
+    parser.add_argument(
+        "python_sdk",
+        type=Path,
+        nargs="?",
+        default=ROOT
+        if (ROOT / "pyproject.toml").is_file()
+        else ROOT.parent / "opentdf-python-sdk",
+    )
+    parser.add_argument(
+        "--rust-sdk",
+        type=Path,
+        default=ROOT
+        if (ROOT / "Cargo.toml").is_file()
+        else ROOT.parent / "opentdf-rust-sdk",
+    )
+    args = parser.parse_args()
+    python_root = args.python_sdk.resolve()
+    rust_root = args.rust_sdk.resolve()
+    check_shared_harness(rust_root, python_root)
     for name in (
         "OTDF_ACCESS_TOKEN",
         "OTDF_SHARED_ACCESS_TOKEN",
@@ -215,14 +324,21 @@ def main() -> None:
         source.write_bytes(original)
         subprocess.run(
             ["go", "build", "-mod=readonly", "-o", str(work / "go-driver"), "."],
-            cwd=ROOT / "tests/interop/go",
+            cwd=HERE / "go",
             env=os.environ | {"CGO_ENABLED": "0"},
             check=True,
+            timeout=600,
         )
-        commands = {
-            peer: command(peer, python_root, work)
-            for peer in ("rust", "python", "go", "java")
-        }
+        commands = packaged_commands(rust_root, python_root, work)
+        commands["go"] = [str(work / "go-driver")]
+        commands["java"] = [
+            "mvn",
+            "-q",
+            "-f",
+            str(HERE / "java/pom.xml"),
+            "compile",
+            "exec:java",
+        ]
         archives = {}
         for peer in commands:
             for profile in (
@@ -251,17 +367,27 @@ def main() -> None:
                     ):
                         raise ValueError(f"unexpected spec manifest in {artifact.name}")
 
-        for reader, driver in commands.items():
-            for writer, artifact in archives.items():
-                if reader == "java" and writer.endswith("-spec"):
-                    continue
-                output = work / f"{writer}-to-{reader}.bin"
-                invoke(reader, driver, "open", artifact, output)
-                if output.read_bytes() != original:
-                    raise ValueError(f"{writer} to {reader} recovered different bytes")
-                print(f"{writer} → {reader} passed", flush=True)
-            if reader == "go":
-                rejection_cases(work, archives, commands, original)
+        def compare(reader: str, writer: str) -> None:
+            output = work / f"{writer}-to-{reader}.bin"
+            invoke(reader, commands[reader], "open", archives[writer], output)
+            if output.read_bytes() != original:
+                raise ValueError(f"{writer} to {reader} recovered different bytes")
+            print(f"{writer} → {reader} passed", flush=True)
+
+        for reader in ("rust", "python", "go"):
+            for writer in archives:
+                compare(reader, writer)
+        rejection_cases(work, archives, commands, original)
+        empty_round_trips(work, commands)
+
+        # Java is already compiled. Run its independent reads concurrently.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(
+                pool.map(
+                    lambda writer: compare("java", writer),
+                    [name for name in archives if name.endswith("-legacy")],
+                )
+            )
 
 
 if __name__ == "__main__":

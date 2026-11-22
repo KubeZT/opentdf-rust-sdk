@@ -1,4 +1,4 @@
 #!/bin/sh
 set -eu
 
-exec "${PYTHON:-python3}" "$(dirname -- "$0")/matrix.py" "$@"
+exec "${PYTHON:-python3}" -B "$(dirname -- "$0")/matrix.py" "$@"
