@@ -2,12 +2,16 @@ use opentdf_rust_sdk::{
     AssertionConfig, AssertionKind, AssertionScope, AssertionState, AssertionStatement,
     AssertionVerification, KasAlgorithm, KasConfig, TdfOptions, TdfProfile, create_tdf,
     create_tdf_with_assertions, create_tdf_with_options, create_tdf_with_profile, open_tdf,
-    open_tdf_with_assertions, open_tdf_with_metadata,
+    open_tdf_with_assertions, open_tdf_with_metadata, version,
 };
 use std::{env, error::Error, fs};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let arguments: Vec<_> = env::args().collect();
+    if matches!(arguments.as_slice(), [_, command] if command == "version") {
+        println!("{}", version());
+        return Ok(());
+    }
     let [_, command, input, output, extra @ ..] = arguments.as_slice() else {
         return Err(
             "usage: tdf_driver COMMAND INPUT OUTPUT [METADATA_FILE [ATTRIBUTE ...]]".into(),
@@ -21,6 +25,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let kas = if command.ends_with("-p256") {
         kas.with_key_algorithm(KasAlgorithm::P256)
+    } else {
+        kas
+    };
+    let kas = if command.starts_with("create") {
+        let variable = if command.ends_with("-p256") {
+            "OTDF_TEST_KAS_EC_KEY_ID"
+        } else {
+            "OTDF_KAS_KEY_ID"
+        };
+        match env::var(variable) {
+            Ok(key_id) => kas.with_key_id(&key_id)?,
+            Err(env::VarError::NotPresent) => kas,
+            Err(error) => return Err(error.into()),
+        }
     } else {
         kas
     };

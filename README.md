@@ -4,8 +4,8 @@ Rust library for the Trusted Data Format (TDF), a format for packaging
 encrypted data with its access policy.
 
 Reads and writes two ZIP profiles with a single RSA or P-256 KAS grant, policy
-attributes, and optional encrypted metadata. The effective payload ceiling
-is 2 TiB under the current segment limits.
+attributes, and optional encrypted metadata. Payloads can reach 2 TiB
+within the 4 MiB manifest limit.
 Supply a bearer token or configure OAuth client credentials for the KAS.
 Use regular input files and keep them unchanged while the SDK reads them.
 The SDK processes the payload in segments from 2 MiB to 64 MiB, uses ZIP64 for
@@ -45,7 +45,8 @@ a private RSA PEM for RS256. Use `open_tdf_with_assertions` to require
 assertion IDs and supply trusted RS256 public keys by ID.
 
 Use `with_key_algorithm(KasAlgorithm::P256)` to choose P-256 wrapping
-and rewrap sessions. `KasConfig::discover(platform, token)` reads the
+and rewrap sessions. Use `with_key_id(kid)?` to pin a wrapping key during
+creation. `KasConfig::discover(platform, token)` reads the
 configured platform's well-known document. It uses the advertised base
 KAS, or the co-hosted KAS when no base key is configured.
 
@@ -77,7 +78,8 @@ to run just the tests. See the [testing guide](docs/testing.md) and
 ## Build the crate package
 
 Run `make package` from a clean checkout. Cargo verifies the package and puts
-the `.crate` file in `target/package/`.
+the `.crate` file in `target/package/`. See [paired releases](docs/release.md)
+to build and verify both SDK packages together.
 
 ## License
 

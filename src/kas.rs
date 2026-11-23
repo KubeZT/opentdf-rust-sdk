@@ -37,6 +37,7 @@ pub struct KasConfig {
     manifest_origin: Option<String>,
     authorization: Authorization,
     key_algorithm: KasAlgorithm,
+    key_id: Option<String>,
     agent: Agent,
 }
 
@@ -97,6 +98,7 @@ impl KasConfig {
             manifest_origin: None,
             authorization,
             key_algorithm: KasAlgorithm::default(),
+            key_id: None,
             agent,
         })
     }
@@ -108,6 +110,15 @@ impl KasConfig {
     pub fn with_key_algorithm(mut self, algorithm: KasAlgorithm) -> Self {
         self.key_algorithm = algorithm;
         self
+    }
+
+    /// Selects a KAS wrapping key for new TDFs. The KAS must return the same key ID.
+    pub fn with_key_id(mut self, key_id: &str) -> Result<Self, Error> {
+        if key_id.is_empty() {
+            return Err(Error::Configuration("KAS key ID must not be empty"));
+        }
+        self.key_id = Some(key_id.to_owned());
+        Ok(self)
     }
 
     /// Configures the single trusted KAS origin used in the archive.
@@ -172,10 +183,16 @@ impl KasConfig {
             KasAlgorithm::Rsa2048 => "rsa:2048",
             KasAlgorithm::P256 => "ec:secp256r1",
         };
-        let response: PublicKeyResponse =
-            self.request("PublicKey", json!({"algorithm": algorithm}))?;
+        let mut request = json!({"algorithm": algorithm});
+        if let Some(key_id) = &self.key_id {
+            request["kid"] = json!(key_id);
+        }
+        let response: PublicKeyResponse = self.request("PublicKey", request)?;
         if response.kid.is_empty() {
             return Err(Error::Kas("expected a KAS key ID"));
+        }
+        if self.key_id.as_ref().is_some_and(|id| id != &response.kid) {
+            return Err(Error::Kas("KAS returned a different key ID"));
         }
 
         let (ciphertext, ephemeral_public_key) = match self.key_algorithm {

@@ -12,6 +12,7 @@ struct Corpus {
     known_assertions: BTreeMap<String, Value>,
     assertion_public_keys: BTreeMap<String, String>,
     cases: Vec<Case>,
+    foreign_inputs: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -206,5 +207,25 @@ fn shared_zip_profile_conformance() {
                 }
             }
         }
+    }
+    for (name, content) in corpus.foreign_inputs {
+        let directory = workspace.path().join(&name);
+        fs::create_dir(&directory).unwrap();
+        let input = directory.join("input.tdf");
+        let output = directory.join("restored.bin");
+        fs::write(&input, STANDARD.decode(content).unwrap()).unwrap();
+        let result = open_tdf_with_rewrap(
+            &input,
+            &output,
+            &corpus.kas_url,
+            AssertionVerification::default(),
+            |_, _| panic!("{name}: unexpectedly requested KAS access"),
+        );
+        assert!(result.is_err(), "{name}: unexpectedly accepted");
+        assert_eq!(
+            fs::read_dir(directory).unwrap().count(),
+            1,
+            "{name}: leaked output"
+        );
     }
 }

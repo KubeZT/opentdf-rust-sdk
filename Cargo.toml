@@ -6,6 +6,7 @@ rust-version = "1.88"
 description = "Rust library for the Trusted Data Format"
 license = "Apache-2.0"
 readme = "README.md"
+repository = "https://github.com/KubeZT/opentdf-rust-sdk"
 
 [dependencies]
 base64 = "0.22"

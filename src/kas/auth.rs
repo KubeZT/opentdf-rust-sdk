@@ -197,6 +197,15 @@ pub(super) fn discover_platform(
     }
 
     let platform = validated_origin(platform)?;
+    let platform_uses_https = validated_url(platform, false)?.scheme_str() == Some("https");
+    if platform_uses_https
+        && let Some(issuer) = issuer
+        && validated_url(issuer, false)?.scheme_str() != Some("https")
+    {
+        return Err(Error::Configuration(
+            "HTTPS platform requires an HTTPS OAuth issuer",
+        ));
+    }
     let invalid = || Error::Configuration("invalid OpenTDF platform discovery response");
     let response = agent
         .get(format!("{platform}/.well-known/opentdf-configuration"))
@@ -214,9 +223,7 @@ pub(super) fn discover_platform(
         None => platform,
     };
     let endpoint = validated_origin(endpoint)?;
-    if validated_url(platform, false)?.scheme_str() == Some("https")
-        && validated_url(endpoint, false)?.scheme_str() != Some("https")
-    {
+    if platform_uses_https && validated_url(endpoint, false)?.scheme_str() != Some("https") {
         return Err(Error::Configuration(
             "discovered KAS endpoint must use HTTPS",
         ));
@@ -265,7 +272,10 @@ fn form_component(value: &str) -> Zeroizing<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{KasConfig, kas::http_agent};
+    use crate::{
+        KasAlgorithm, KasConfig,
+        kas::{ec, http_agent},
+    };
     use serde_json::{Value, json};
     use std::{
         io::{BufRead, BufReader, Read, Write as _},
@@ -276,7 +286,7 @@ mod tests {
     struct Exchange {
         request_line: &'static str,
         authorization: Option<String>,
-        form: &'static str,
+        body: &'static str,
         response: Value,
     }
 
@@ -311,10 +321,16 @@ mod tests {
                         length = value.trim().parse::<usize>().unwrap();
                     }
                 }
-                let mut form = vec![0; length];
-                reader.read_exact(&mut form).unwrap();
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
                 assert_eq!(auth, exchange.authorization);
-                assert_eq!(form, exchange.form.as_bytes());
+                if exchange.body.starts_with('{') {
+                    let actual: Value = serde_json::from_slice(&body).unwrap();
+                    let expected: Value = serde_json::from_str(exchange.body).unwrap();
+                    assert_eq!(actual, expected);
+                } else {
+                    assert_eq!(body, exchange.body.as_bytes());
+                }
                 let response = exchange.response.to_string();
                 write!(
                     stream,
@@ -334,7 +350,7 @@ mod tests {
             vec![Exchange {
                 request_line: "GET /.well-known/opentdf-configuration HTTP/1.1",
                 authorization: None,
-                form: "",
+                body: "",
                 response: json!({"base_key": {"kas_uri": "https://trusted-kas.example"}}),
             }]
         });
@@ -354,7 +370,7 @@ mod tests {
                 vec![Exchange {
                     request_line: "GET /.well-known/opentdf-configuration HTTP/1.1",
                     authorization: None,
-                    form: "",
+                    body: "",
                     response: body,
                 }]
             });
@@ -370,7 +386,7 @@ mod tests {
             vec![Exchange {
                 request_line: "GET /.well-known/opentdf-configuration HTTP/1.1",
                 authorization: None,
-                form: "",
+                body: "",
                 response: json!({"platform_issuer": format!("{origin}/elsewhere")}),
             }]
         });
@@ -390,12 +406,63 @@ mod tests {
     }
 
     #[test]
+    fn https_platform_rejects_plaintext_issuer_before_discovery() {
+        let result = KasConfig::discover_with_client_credentials(
+            "https://127.0.0.1:1",
+            "http://127.0.0.1:2/issuer",
+            "fixture-id",
+            "fixture-secret",
+        );
+        assert!(matches!(
+            result,
+            Err(Error::Configuration(
+                "HTTPS platform requires an HTTPS OAuth issuer"
+            ))
+        ));
+    }
+
+    #[test]
+    fn wrapping_requests_and_checks_a_pinned_kas_key_id() {
+        let public_key = ec::keypair().unwrap().public_key_to_pem().unwrap();
+        let public_key = String::from_utf8(public_key).unwrap();
+        let (origin, server) = serve(|_| {
+            let exchange = |body, kid| Exchange {
+                request_line: "POST /kas.AccessService/PublicKey HTTP/1.1",
+                authorization: Some("Bearer fixture-token".into()),
+                body,
+                response: json!({"kid": kid, "publicKey": public_key}),
+            };
+            let pinned_request = r#"{"algorithm":"ec:secp256r1","kid":"pinned"}"#;
+            vec![
+                exchange(r#"{"algorithm":"ec:secp256r1"}"#, "default"),
+                exchange(pinned_request, "pinned"),
+                exchange(pinned_request, "other"),
+            ]
+        });
+        let kas = KasConfig::new(&origin, "fixture-token")
+            .unwrap()
+            .with_key_algorithm(KasAlgorithm::P256);
+        assert_eq!(kas.wrap(&[0; 32]).unwrap().kid, "default");
+        let kas = kas.with_key_id("pinned").unwrap();
+        assert_eq!(kas.wrap(&[0; 32]).unwrap().kid, "pinned");
+        assert!(matches!(
+            kas.wrap(&[0; 32]),
+            Err(Error::Kas("KAS returned a different key ID"))
+        ));
+        assert!(matches!(
+            kas.with_key_id(""),
+            Err(Error::Configuration("KAS key ID must not be empty"))
+        ));
+        server.join().unwrap();
+    }
+
+    #[test]
     fn oauth_rejects_a_token_endpoint_outside_the_issuer_origin() {
         let (origin, server) = serve(|origin| {
             vec![Exchange {
                 request_line: "GET /issuer/.well-known/openid-configuration HTTP/1.1",
                 authorization: None,
-                form: "",
+                body: "",
                 response: json!({
                     "issuer": format!("{origin}/issuer"),
                     "token_endpoint": "https://another-origin.example/token"
@@ -426,7 +493,7 @@ mod tests {
                     "Basic {}",
                     STANDARD.encode(b"client%3Aid:fixture+%2B+secret")
                 )),
-                form: "grant_type=client_credentials",
+                body: "grant_type=client_credentials",
                 response: json!({
                     "access_token": access_token,
                     "token_type": "Bearer",
@@ -437,7 +504,7 @@ mod tests {
                 Exchange {
                     request_line: "GET /issuer/.well-known/openid-configuration HTTP/1.1",
                     authorization: None,
-                    form: "",
+                    body: "",
                     response: json!({
                         "issuer": format!("{origin}/issuer"),
                         "token_endpoint": format!("{origin}/issuer/token"),
