@@ -6,7 +6,7 @@ use base64::{
 use openssl::{
     encrypt::{Decrypter, Encrypter},
     hash::MessageDigest,
-    pkey::{PKey, Public},
+    pkey::{PKey, Private, Public},
     rsa::{Padding, Rsa},
     sign::Signer,
 };
@@ -16,45 +16,104 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ureq::{Agent, http::Uri};
 use zeroize::Zeroizing;
 
-/// The KAS endpoint, its OAuth bearer token, and an optional trusted archive origin.
+mod auth;
+mod ec;
+
+use auth::{Authorization, discover_platform};
+
+/// Algorithm for KAS key wrapping and the rewrap session key.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum KasAlgorithm {
+    /// RSA-2048 OAEP, the default.
+    #[default]
+    Rsa2048,
+    /// Ephemeral P-256 ECDH with the OpenTDF HKDF and AES-GCM wire format.
+    P256,
+}
+
+/// The trusted KAS endpoint, its authentication, and an optional archive origin.
 pub struct KasConfig {
     endpoint: String,
     manifest_origin: Option<String>,
-    token: Zeroizing<String>,
+    authorization: Authorization,
+    key_algorithm: KasAlgorithm,
     agent: Agent,
 }
 
 impl KasConfig {
     /// Uses HTTPS, with HTTP available for loopback development endpoints.
     pub fn new(endpoint: &str, access_token: impl Into<String>) -> Result<Self, Error> {
-        let endpoint = validated_origin(endpoint)?;
-        let token = Zeroizing::new(access_token.into());
-        if token.is_empty()
-            || !token
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b))
-        {
-            return Err(Error::Configuration("invalid bearer token"));
-        }
-        let agent = Agent::config_builder()
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .proxy(None)
-            .timeout_global(Some(Duration::from_secs(15)))
-            .build()
-            .into();
+        Self::configured(
+            endpoint,
+            Authorization::bearer(access_token.into())?,
+            http_agent(),
+        )
+    }
+
+    /// Uses an explicit KAS endpoint and fetches a token from the configured OIDC issuer on demand.
+    pub fn from_client_credentials(
+        endpoint: &str,
+        issuer: &str,
+        client_id: &str,
+        client_secret: &str,
+    ) -> Result<Self, Error> {
+        Self::configured(
+            endpoint,
+            Authorization::client_credentials(issuer, client_id, client_secret)?,
+            http_agent(),
+        )
+    }
+
+    /// Discovers the KAS from a trusted platform, using its own origin if it advertises no base key.
+    pub fn discover(platform: &str, access_token: impl Into<String>) -> Result<Self, Error> {
+        let authorization = Authorization::bearer(access_token.into())?;
+        let agent = http_agent();
+        let endpoint = discover_platform(&agent, platform, None)?;
+        Self::configured(&endpoint, authorization, agent)
+    }
+
+    /// Discovers the KAS from a trusted platform and checks its issuer against the configured issuer.
+    ///
+    /// A token is fetched when the SDK first needs to make a KAS request.
+    pub fn discover_with_client_credentials(
+        platform: &str,
+        issuer: &str,
+        client_id: &str,
+        client_secret: &str,
+    ) -> Result<Self, Error> {
+        let authorization = Authorization::client_credentials(issuer, client_id, client_secret)?;
+        let agent = http_agent();
+        let endpoint = discover_platform(&agent, platform, Some(issuer))?;
+        Self::configured(&endpoint, authorization, agent)
+    }
+
+    fn configured(
+        endpoint: &str,
+        authorization: Authorization,
+        agent: Agent,
+    ) -> Result<Self, Error> {
         Ok(Self {
-            endpoint: endpoint.to_owned(),
+            endpoint: validated_origin(endpoint)?.to_owned(),
             manifest_origin: None,
-            token,
+            authorization,
+            key_algorithm: KasAlgorithm::default(),
             agent,
         })
+    }
+
+    /// Selects the algorithm for new TDFs and rewrap sessions.
+    ///
+    /// When opening a TDF, the archived key and the rewrap session can use different algorithms.
+    #[must_use]
+    pub fn with_key_algorithm(mut self, algorithm: KasAlgorithm) -> Self {
+        self.key_algorithm = algorithm;
+        self
     }
 
     /// Configures the single trusted KAS origin used in the archive.
     ///
     /// New archives record this origin. Readers require an exact match. Requests
-    /// and bearer tokens still go to the endpoint passed to [Self::new].
+    /// and bearer tokens still go to the configured transport endpoint.
     pub fn with_manifest_origin(mut self, origin: &str) -> Result<Self, Error> {
         self.manifest_origin = Some(validated_origin(origin)?.to_owned());
         Ok(self)
@@ -65,11 +124,12 @@ impl KasConfig {
     }
 
     fn request<T: DeserializeOwned>(&self, method: &str, body: impl Serialize) -> Result<T, Error> {
+        let authorization = self.authorization.header(&self.agent)?;
         let mut response = self
             .agent
             .post(format!("{}/kas.AccessService/{method}", self.endpoint))
             .header("Connect-Protocol-Version", "1")
-            .header("Authorization", format!("Bearer {}", self.token.as_str()))
+            .header("Authorization", authorization.as_str())
             .send_json(body)
             .map_err(|_| Error::Kas("transport error"))?;
         match response.status().as_u16() {
@@ -100,7 +160,7 @@ impl KasConfig {
             .map_err(|_| Error::Kas("invalid response"))
     }
 
-    pub(crate) fn public_key(&self) -> Result<(String, PKey<Public>), Error> {
+    pub(crate) fn wrap(&self, dek: &[u8; 32]) -> Result<WrappedKey, Error> {
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct PublicKeyResponse {
@@ -108,13 +168,36 @@ impl KasConfig {
             public_key: String,
         }
 
+        let algorithm = match self.key_algorithm {
+            KasAlgorithm::Rsa2048 => "rsa:2048",
+            KasAlgorithm::P256 => "ec:secp256r1",
+        };
         let response: PublicKeyResponse =
-            self.request("PublicKey", json!({"algorithm": "rsa:2048"}))?;
-        let key = PKey::public_key_from_pem(response.public_key.as_bytes())?;
-        if response.kid.is_empty() || key.rsa()?.size() != 256 {
-            return Err(Error::Kas("expected an RSA-2048 KAS key and key ID"));
+            self.request("PublicKey", json!({"algorithm": algorithm}))?;
+        if response.kid.is_empty() {
+            return Err(Error::Kas("expected a KAS key ID"));
         }
-        Ok((response.kid, key))
+
+        let (ciphertext, ephemeral_public_key) = match self.key_algorithm {
+            KasAlgorithm::Rsa2048 => {
+                let key = PKey::public_key_from_pem(response.public_key.as_bytes())?;
+                if key.bits() != 2048 || key.rsa().is_err() {
+                    return Err(Error::Kas("expected an RSA-2048 KAS key"));
+                }
+                (wrap_rsa_key(&key, dek)?, None)
+            }
+            KasAlgorithm::P256 => {
+                let key = ec::public_key(&response.public_key)
+                    .map_err(|_| Error::Kas("expected a P-256 KAS key"))?;
+                let (ephemeral, ciphertext) = ec::wrap(&key, dek)?;
+                (STANDARD.encode(ciphertext), Some(ephemeral))
+            }
+        };
+        Ok(WrappedKey {
+            kid: response.kid,
+            ciphertext,
+            ephemeral_public_key,
+        })
     }
 
     pub(crate) fn rewrap(
@@ -126,9 +209,13 @@ impl KasConfig {
         #[serde(rename_all = "camelCase")]
         struct RewrapResponse {
             entity_wrapped_key: String,
+            session_public_key: Option<String>,
         }
 
-        let session = PKey::from_rsa(Rsa::generate(2048)?)?;
+        let (session, header) = match self.key_algorithm {
+            KasAlgorithm::Rsa2048 => (PKey::from_rsa(Rsa::generate(2048)?)?, br#"{"alg":"RS256"}"#),
+            KasAlgorithm::P256 => (ec::keypair()?, br#"{"alg":"ES256"}"#),
+        };
         let pem = String::from_utf8(session.public_key_to_pem()?).map_err(|_| Error::Crypto)?;
         let request_body = json!({
             "policy": policy,
@@ -142,13 +229,22 @@ impl KasConfig {
         let claims = json!({"requestBody": request_body.to_string(), "iat": iat, "exp": iat + 60});
         let signing_input = format!(
             "{}.{}",
-            URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#),
+            URL_SAFE_NO_PAD.encode(header),
             URL_SAFE_NO_PAD.encode(claims.to_string()),
         );
-        let mut signer = Signer::new(MessageDigest::sha256(), &session)?;
-        signer.set_rsa_padding(Padding::PKCS1)?;
-        signer.update(signing_input.as_bytes())?;
-        let signature = URL_SAFE_NO_PAD.encode(signer.sign_to_vec()?);
+        let signature = match self.key_algorithm {
+            KasAlgorithm::Rsa2048 => {
+                let mut signer = Signer::new(MessageDigest::sha256(), &session)?;
+                signer.set_rsa_padding(Padding::PKCS1)?;
+                signer.update(signing_input.as_bytes())?;
+                signer.sign_to_vec()?
+            }
+            KasAlgorithm::P256 => {
+                let signer = ec::keypair()?;
+                ec::sign_request(&signer, signing_input.as_bytes())?
+            }
+        };
+        let signature = URL_SAFE_NO_PAD.encode(signature);
         let response: RewrapResponse = self.request(
             "Rewrap",
             json!({"signedRequestToken": format!("{signing_input}.{signature}")}),
@@ -156,34 +252,86 @@ impl KasConfig {
         let wrapped = STANDARD
             .decode(response.entity_wrapped_key)
             .map_err(|_| Error::Kas("invalid wrapped session key"))?;
-        if wrapped.len() != 256 {
-            return Err(Error::Kas("invalid wrapped session key size"));
+        match self.key_algorithm {
+            KasAlgorithm::Rsa2048 => unwrap_rsa_key(&session, &wrapped),
+            KasAlgorithm::P256 => {
+                let pem = response
+                    .session_public_key
+                    .as_deref()
+                    .ok_or(Error::Kas("missing P-256 KAS session key"))?;
+                let peer =
+                    ec::public_key(pem).map_err(|_| Error::Kas("invalid P-256 KAS session key"))?;
+                ec::unwrap(&session, &peer, &wrapped)
+            }
         }
-        let mut decrypt = Decrypter::new(&session)?;
-        decrypt.set_rsa_padding(Padding::PKCS1_OAEP)?;
-        decrypt.set_rsa_oaep_md(MessageDigest::sha1())?;
-        decrypt.set_rsa_mgf1_md(MessageDigest::sha1())?;
-        let mut decoded = Zeroizing::new(vec![0; decrypt.decrypt_len(&wrapped)?]);
-        if decrypt.decrypt(&wrapped, decoded.as_mut_slice())? != 32 {
-            return Err(Error::Kas("invalid data key size"));
-        }
-        let mut key = Zeroizing::new([0; 32]);
-        key.copy_from_slice(&decoded[..32]);
-        Ok(key)
     }
 }
 
+pub(crate) struct WrappedKey {
+    pub(crate) kid: String,
+    pub(crate) ciphertext: String,
+    pub(crate) ephemeral_public_key: Option<String>,
+}
+
+pub(crate) fn wrapped_key_length(kind: &str, ephemeral: Option<&str>) -> Result<usize, Error> {
+    match (kind, ephemeral) {
+        ("wrapped", None) => Ok(256),
+        ("ec-wrapped", Some(pem)) => {
+            ec::public_key(pem)?;
+            Ok(ec::WRAPPED_LEN)
+        }
+        _ => Err(Error::Invalid("unsupported KAS key wrapping")),
+    }
+}
+
+fn unwrap_rsa_key(session: &PKey<Private>, wrapped: &[u8]) -> Result<Zeroizing<[u8; 32]>, Error> {
+    if wrapped.len() != 256 {
+        return Err(Error::Kas("invalid wrapped session key size"));
+    }
+    let mut decrypt = Decrypter::new(session)?;
+    decrypt.set_rsa_padding(Padding::PKCS1_OAEP)?;
+    decrypt.set_rsa_oaep_md(MessageDigest::sha1())?;
+    decrypt.set_rsa_mgf1_md(MessageDigest::sha1())?;
+    let mut decoded = Zeroizing::new(vec![0; decrypt.decrypt_len(wrapped)?]);
+    if decrypt.decrypt(wrapped, decoded.as_mut_slice())? != 32 {
+        return Err(Error::Kas("invalid data key size"));
+    }
+    let mut key = Zeroizing::new([0; 32]);
+    key.copy_from_slice(&decoded[..32]);
+    Ok(key)
+}
+
+fn http_agent() -> Agent {
+    Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(15)))
+        .build()
+        .into()
+}
+
 fn validated_origin(origin: &str) -> Result<&str, Error> {
-    let invalid = || Error::Configuration("expected an HTTPS origin or loopback HTTP origin");
-    if !origin.is_ascii()
-        || origin
+    if validated_url(origin, false)?.path() != "/" {
+        return Err(Error::Configuration(
+            "expected an HTTPS origin or loopback HTTP origin",
+        ));
+    }
+    Ok(origin.strip_suffix('/').unwrap_or(origin))
+}
+
+fn validated_url(url: &str, allow_query: bool) -> Result<Uri, Error> {
+    let invalid = || Error::Configuration("expected an HTTPS URL or loopback HTTP URL");
+    if !url.is_ascii()
+        || url
             .bytes()
             .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
-        || origin.contains(['?', '#', '@', '\\'])
+        || url.contains(['#', '@', '\\'])
+        || (!allow_query && url.contains('?'))
     {
         return Err(invalid());
     }
-    let uri: Uri = origin.parse().map_err(|_| invalid())?;
+    let uri: Uri = url.parse().map_err(|_| invalid())?;
     let host = uri
         .host()
         .filter(|host| !host.is_empty())
@@ -199,16 +347,15 @@ fn validated_origin(origin: &str) -> Result<&str, Error> {
                 && port.parse::<u16>().is_ok()
         });
     let loopback = host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "[::1]");
-    if uri.path() != "/"
-        || !valid_port
+    if !valid_port
         || !(uri.scheme_str() == Some("https") || (uri.scheme_str() == Some("http") && loopback))
     {
         return Err(invalid());
     }
-    Ok(origin.strip_suffix('/').unwrap_or(origin))
+    Ok(uri)
 }
 
-pub(crate) fn wrap_key(key: &PKey<Public>, dek: &[u8; 32]) -> Result<String, Error> {
+fn wrap_rsa_key(key: &PKey<Public>, dek: &[u8; 32]) -> Result<String, Error> {
     // This RSA-OAEP parameter set is part of the Java/KAS wire profile.
     let mut encrypt = Encrypter::new(key)?;
     encrypt.set_rsa_padding(Padding::PKCS1_OAEP)?;

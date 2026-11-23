@@ -1,6 +1,6 @@
 use opentdf_rust_sdk::{
     AssertionConfig, AssertionKind, AssertionScope, AssertionState, AssertionStatement,
-    AssertionVerification, KasConfig, TdfOptions, TdfProfile, create_tdf,
+    AssertionVerification, KasAlgorithm, KasConfig, TdfOptions, TdfProfile, create_tdf,
     create_tdf_with_assertions, create_tdf_with_options, create_tdf_with_profile, open_tdf,
     open_tdf_with_assertions, open_tdf_with_metadata,
 };
@@ -13,22 +13,29 @@ fn main() -> Result<(), Box<dyn Error>> {
             "usage: tdf_driver COMMAND INPUT OUTPUT [METADATA_FILE [ATTRIBUTE ...]]".into(),
         );
     };
-    let kas = KasConfig::new(&env::var("OTDF_KAS_URL")?, env::var("OTDF_ACCESS_TOKEN")?)?;
+    let kas = kas_config()?;
     let kas = match env::var("OTDF_MANIFEST_KAS_URL") {
         Ok(origin) if !origin.is_empty() => kas.with_manifest_origin(&origin)?,
         Ok(_) | Err(env::VarError::NotPresent) => kas,
         Err(error) => return Err(error.into()),
     };
+    let kas = if command.ends_with("-p256") {
+        kas.with_key_algorithm(KasAlgorithm::P256)
+    } else {
+        kas
+    };
     match (command.as_str(), extra) {
-        ("create", []) => create_tdf(input, output, &kas, &env::var("OTDF_ATTRIBUTE")?)?,
-        ("create-spec", []) => create_tdf_with_profile(
+        ("create" | "create-p256", []) => {
+            create_tdf(input, output, &kas, &env::var("OTDF_ATTRIBUTE")?)?
+        }
+        ("create-spec" | "create-spec-p256", []) => create_tdf_with_profile(
             input,
             output,
             &kas,
             &env::var("OTDF_ATTRIBUTE")?,
             TdfProfile::Spec,
         )?,
-        ("open", []) => open_tdf(input, output, &kas)?,
+        ("open" | "open-p256", []) => open_tdf(input, output, &kas)?,
         ("create-features" | "create-spec-features", [metadata, attributes @ ..]) => {
             let metadata = fs::read_to_string(metadata)?;
             let attributes: Vec<_> = attributes.iter().map(String::as_str).collect();
@@ -108,4 +115,39 @@ fn main() -> Result<(), Box<dyn Error>> {
         _ => return Err("invalid command or arguments".into()),
     }
     Ok(())
+}
+
+fn kas_config() -> Result<KasConfig, Box<dyn Error>> {
+    let mode = env::var("OTDF_TEST_AUTH_MODE").unwrap_or_default();
+    let kas = match mode.as_str() {
+        "" | "bearer" => {
+            KasConfig::new(&env::var("OTDF_KAS_URL")?, env::var("OTDF_ACCESS_TOKEN")?)?
+        }
+        "discover" => KasConfig::discover(
+            &env::var("OTDF_PLATFORM_URL")?,
+            env::var("OTDF_ACCESS_TOKEN")?,
+        )?,
+        "client-credentials" | "discover-client-credentials" => {
+            let issuer = env::var("OTDF_TEST_ISSUER")?;
+            let client_id = env::var("OTDF_CLIENT_ID")?;
+            let client_secret = env::var("OTDF_CLIENT_SECRET")?;
+            if mode == "client-credentials" {
+                KasConfig::from_client_credentials(
+                    &env::var("OTDF_KAS_URL")?,
+                    &issuer,
+                    &client_id,
+                    &client_secret,
+                )?
+            } else {
+                KasConfig::discover_with_client_credentials(
+                    &env::var("OTDF_PLATFORM_URL")?,
+                    &issuer,
+                    &client_id,
+                    &client_secret,
+                )?
+            }
+        }
+        _ => return Err("invalid test authentication mode".into()),
+    };
+    Ok(kas)
 }

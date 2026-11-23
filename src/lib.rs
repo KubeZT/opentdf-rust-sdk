@@ -3,7 +3,7 @@
 mod kas;
 mod tdf;
 
-pub use kas::KasConfig;
+pub use kas::{KasAlgorithm, KasConfig};
 pub use tdf::{
     AssertionConfig, AssertionKind, AssertionScope, AssertionState, AssertionStatement,
     AssertionVerification, TdfOptions, TdfProfile, create_tdf, create_tdf_with_assertions,

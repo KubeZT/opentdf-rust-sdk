@@ -3,10 +3,10 @@
 Rust library for the Trusted Data Format (TDF), a format for packaging
 encrypted data with its access policy.
 
-Reads and writes two ZIP profiles with a single RSA KAS grant, policy
+Reads and writes two ZIP profiles with a single RSA or P-256 KAS grant, policy
 attributes, and optional encrypted metadata. The effective payload ceiling
 is 2 TiB under the current segment limits.
-Supply a bearer token for the configured KAS.
+Supply a bearer token or configure OAuth client credentials for the KAS.
 Use regular input files and keep them unchanged while the SDK reads them.
 The SDK processes the payload in segments from 2 MiB to 64 MiB, uses ZIP64 for
 large archives, and publishes the completed output without replacing an
@@ -43,6 +43,16 @@ Pass `AssertionConfig` entries to `create_tdf_with_assertions` to sign
 assertions. Omit the signing key to use the TDF's key with HS256, or pass
 a private RSA PEM for RS256. Use `open_tdf_with_assertions` to require
 assertion IDs and supply trusted RS256 public keys by ID.
+
+Use `with_key_algorithm(KasAlgorithm::P256)` to choose P-256 wrapping
+and rewrap sessions. `KasConfig::discover(platform, token)` reads the
+configured platform's well-known document. It uses the advertised base
+KAS, or the co-hosted KAS when no base key is configured.
+
+For OAuth, use `KasConfig::from_client_credentials(kas, issuer, id, secret)`
+or `KasConfig::discover_with_client_credentials(platform, issuer, id, secret)`.
+Platform discovery checks the configured issuer before using it. OIDC
+discovery keeps token requests on that issuer's origin.
 
 For a KAS that serves archives issued under another trusted origin, use
 `KasConfig::new(kas_endpoint, access_token)?.with_manifest_origin(archive_origin)?`.

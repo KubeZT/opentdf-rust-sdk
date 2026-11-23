@@ -1,4 +1,4 @@
-use crate::{Error, KasConfig, kas::wrap_key};
+use crate::{Error, KasConfig, kas::wrapped_key_length};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use openssl::{
     hash::MessageDigest,
@@ -110,6 +110,12 @@ struct KeyAccess {
     url: String,
     protocol: String,
     wrapped_key: String,
+    #[serde(
+        default,
+        deserialize_with = "present_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    ephemeral_public_key: Option<String>,
     policy_binding: PolicyBinding,
     #[serde(default)]
     encrypted_metadata: String,
@@ -322,15 +328,21 @@ pub fn create_tdf_with_assertions(
         .checked_sub(policy.len() + encrypted_metadata.len())
         .ok_or(Error::Limit("manifest size"))?;
     let assertions = assertion::prepare(assertions, budget)?;
-    let (kid, public_key) = kas.public_key()?;
+    let wrapped = kas.wrap(&dek)?;
     let access = KeyAccess {
-        r#type: "wrapped".into(),
+        r#type: if wrapped.ephemeral_public_key.is_some() {
+            "ec-wrapped"
+        } else {
+            "wrapped"
+        }
+        .into(),
         protocol: "kas".into(),
         url: kas.manifest_origin().into(),
-        kid,
+        kid: wrapped.kid,
         sid: String::new(),
         schema_version: "1.0".into(),
-        wrapped_key: wrap_key(&public_key, &dek)?,
+        wrapped_key: wrapped.ciphertext,
+        ephemeral_public_key: wrapped.ephemeral_public_key,
         encrypted_metadata,
         policy_binding: PolicyBinding {
             alg: "HS256".into(),
@@ -746,7 +758,6 @@ fn read_manifest(archive: &mut ZipArchive<File>) -> Result<(TdfProfile, Manifest
         || !enc.method.iv.is_empty()
         || info.segment_hash_alg != "GMAC"
         || info.root_signature.alg != "HS256"
-        || access.r#type != "wrapped"
         || access.protocol != "kas"
         || access.schema_version != "1.0"
         || access.policy_binding.alg != "HS256"
@@ -755,7 +766,8 @@ fn read_manifest(archive: &mut ZipArchive<File>) -> Result<(TdfProfile, Manifest
     {
         return Err(Error::Invalid("unsupported ZIP TDF profile"));
     }
-    decode_fixed(&access.wrapped_key, 256)?;
+    let key_length = wrapped_key_length(&access.r#type, access.ephemeral_public_key.as_deref())?;
+    decode_fixed(&access.wrapped_key, key_length)?;
     let binding_size = match profile {
         TdfProfile::Java => 64,
         TdfProfile::Spec => 32,
@@ -1104,6 +1116,7 @@ mod tests {
             url: KAS.into(),
             protocol: "kas".into(),
             wrapped_key: STANDARD.encode([0; 256]),
+            ephemeral_public_key: None,
             policy_binding: PolicyBinding {
                 alg: "HS256".into(),
                 hash: policy_hash(profile, KEY, &policy).unwrap(),
