@@ -407,7 +407,9 @@ fn open_tdf_with_rewrap(
     verification: AssertionVerification<'_>,
     rewrap: impl FnOnce(&str, &KeyAccess) -> Result<Zeroizing<[u8; 32]>, Error>,
 ) -> Result<Option<String>, Error> {
-    let mut archive = open_archive(open_input(input)?)?;
+    let input = open_input(input)?;
+    let archive_length = input.metadata()?.len();
+    let mut archive = open_archive(input)?;
     let (profile, manifest, expected_size) = read_manifest(&mut archive)?;
     let enc = manifest.encryption_information;
     let [access] = enc.key_access;
@@ -449,6 +451,9 @@ fn open_tdf_with_rewrap(
         metadata_iv,
         &tags,
     )?;
+    if archive.into_inner().metadata()?.len() != archive_length {
+        return Err(Error::Invalid("TDF size changed while reading"));
+    }
     publish(temporary, output)?;
     Ok(metadata)
 }
@@ -1283,24 +1288,24 @@ mod tests {
     }
 
     #[test]
-    fn plans_adaptive_segments_without_reading_a_large_file() {
-        let gib = 1024 * MIB as u64;
-        let tib = 1024 * gib;
-        for (size, segment_size, spec_count, java_count) in [
-            (64 * gib, 2 * MIB, 32768, 32769),
-            (64 * gib + 1, 3 * MIB, 21846, 21846),
-            (256 * gib, 8 * MIB, 32768, 32769),
-            (2 * tib, 64 * MIB, 32768, 32769),
-        ] {
-            assert_eq!(writer_segment_size(size), segment_size);
-            assert_eq!(
-                writer_segment_count(size, segment_size, TdfProfile::Spec),
-                spec_count
-            );
-            assert_eq!(
-                writer_segment_count(size, segment_size, TdfProfile::Java),
-                java_count
-            );
+    fn changes_segment_width_at_every_adaptive_boundary() {
+        for width in 2..=MAX_SEGMENT_SIZE / MIB {
+            let segment_size = width * MIB;
+            let boundary = segment_size as u64 * MAX_DATA_SEGMENTS as u64;
+            for length in [boundary - 1, boundary] {
+                assert_eq!(writer_segment_size(length), segment_size);
+                assert_eq!(
+                    writer_segment_count(length, segment_size, TdfProfile::Spec),
+                    32768
+                );
+                assert_eq!(
+                    writer_segment_count(length, segment_size, TdfProfile::Java),
+                    if length == boundary { 32769 } else { 32768 },
+                );
+            }
+            if boundary < MAX_PLAINTEXT {
+                assert_eq!(writer_segment_size(boundary + 1), segment_size + MIB);
+            }
         }
     }
 
@@ -1677,6 +1682,34 @@ mod tests {
     }
 
     #[test]
+    fn rejects_an_archive_that_grows_during_rewrap() {
+        for profile in [TdfProfile::Java, TdfProfile::Spec] {
+            let fixture = test_profile_archive(b"payload", profile);
+            let workspace = tempfile::tempdir().unwrap();
+            let output = workspace.path().join("output.bin");
+            let result = open_tdf_with_rewrap(
+                fixture.path(),
+                &output,
+                KAS,
+                AssertionVerification::default(),
+                |_, _| {
+                    let mut writer = OpenOptions::new()
+                        .append(true)
+                        .open(fixture.path())
+                        .unwrap();
+                    writer.write_all(b"extra").unwrap();
+                    Ok(Zeroizing::new(*KEY))
+                },
+            );
+            assert!(matches!(
+                result,
+                Err(Error::Invalid("TDF size changed while reading"))
+            ));
+            assert_eq!(std::fs::read_dir(workspace.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
     fn rejects_a_spec_archive_with_a_legacy_version_field() {
         for legacy_version in [PROFILE_VERSION.into(), serde_json::Value::Null] {
             let fixture = rewrite_spec_fixture(PAYLOAD, |manifest, _| {
@@ -1716,6 +1749,24 @@ mod tests {
     }
 
     proptest::proptest! {
+        #[test]
+        fn plans_segments_for_any_supported_length(length in 0..=MAX_PLAINTEXT) {
+            use proptest::prop_assert;
+
+            let width = writer_segment_size(length);
+            let spec_count = writer_segment_count(length, width, TdfProfile::Spec);
+            let java_count = writer_segment_count(length, width, TdfProfile::Java);
+            prop_assert!((SEGMENT_SIZE..=MAX_SEGMENT_SIZE).contains(&width));
+            prop_assert!(width.is_multiple_of(MIB));
+            prop_assert!(width == SEGMENT_SIZE || (width - MIB) as u64 * (MAX_DATA_SEGMENTS as u64) < length);
+            prop_assert!((1..=MAX_DATA_SEGMENTS as u64).contains(&spec_count));
+            prop_assert!((1..=MAX_SEGMENTS as u64).contains(&java_count));
+            prop_assert!((spec_count - 1) * (width as u64) < length || length == 0);
+            prop_assert!(length <= spec_count * width as u64);
+            prop_assert!((java_count - 1) * width as u64 <= length);
+            prop_assert!(length < java_count * width as u64);
+        }
+
         #[test]
         fn single_segment_binary_round_trip(
             plaintext in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..512),

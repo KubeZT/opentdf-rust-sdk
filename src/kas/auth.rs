@@ -1,4 +1,4 @@
-use super::{validated_origin, validated_url};
+use super::{MAX_RESPONSE, read_json_object, validated_origin, validated_url};
 use crate::Error;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
@@ -238,12 +238,7 @@ fn read_json<T: DeserializeOwned>(
     if response.status().as_u16() != 200 {
         return Err(error());
     }
-    response
-        .body_mut()
-        .with_config()
-        .limit(64 * 1024)
-        .read_json()
-        .map_err(|_| error())
+    read_json_object(&mut response, MAX_RESPONSE).ok_or_else(error)
 }
 
 fn valid_token(token: &str) -> bool {
@@ -274,75 +269,12 @@ mod tests {
     use super::*;
     use crate::{
         KasAlgorithm, KasConfig,
-        kas::{ec, http_agent},
+        kas::{
+            ec, http_agent,
+            test_server::{Exchange, json_response, response, serve},
+        },
     };
-    use serde_json::{Value, json};
-    use std::{
-        io::{BufRead, BufReader, Read, Write as _},
-        net::TcpListener,
-        thread::{self, JoinHandle},
-    };
-
-    struct Exchange {
-        request_line: &'static str,
-        authorization: Option<String>,
-        body: &'static str,
-        response: Value,
-    }
-
-    fn serve(exchanges: impl FnOnce(&str) -> Vec<Exchange>) -> (String, JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let exchanges = exchanges(&origin);
-        let server = thread::spawn(move || {
-            for exchange in exchanges {
-                let (mut stream, _) = listener.accept().unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let mut reader = BufReader::new(&mut stream);
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                assert_eq!(line.trim_end(), exchange.request_line);
-                let mut auth = None;
-                let mut length = 0;
-                loop {
-                    line.clear();
-                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
-                    let header = line.trim_end();
-                    if header.is_empty() {
-                        break;
-                    }
-                    let (name, value) = header.split_once(':').unwrap();
-                    if name.eq_ignore_ascii_case("authorization") {
-                        auth = Some(value.trim().to_owned());
-                    }
-                    if name.eq_ignore_ascii_case("content-length") {
-                        length = value.trim().parse::<usize>().unwrap();
-                    }
-                }
-                let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
-                assert_eq!(auth, exchange.authorization);
-                if exchange.body.starts_with('{') {
-                    let actual: Value = serde_json::from_slice(&body).unwrap();
-                    let expected: Value = serde_json::from_str(exchange.body).unwrap();
-                    assert_eq!(actual, expected);
-                } else {
-                    assert_eq!(body, exchange.body.as_bytes());
-                }
-                let response = exchange.response.to_string();
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    response.len(),
-                    response
-                )
-                .unwrap();
-            }
-        });
-        (origin, server)
-    }
+    use serde_json::json;
 
     #[test]
     fn discovery_uses_the_advertised_kas_without_sending_a_bearer() {
@@ -350,8 +282,10 @@ mod tests {
             vec![Exchange {
                 request_line: "GET /.well-known/opentdf-configuration HTTP/1.1",
                 authorization: None,
-                body: "",
-                response: json!({"base_key": {"kas_uri": "https://trusted-kas.example"}}),
+                body: Some(""),
+                response: json_response(
+                    json!({"base_key": {"kas_uri": "https://trusted-kas.example"}}),
+                ),
             }]
         });
         let kas = KasConfig::discover(&origin, "fixture-token").unwrap();
@@ -370,8 +304,8 @@ mod tests {
                 vec![Exchange {
                     request_line: "GET /.well-known/opentdf-configuration HTTP/1.1",
                     authorization: None,
-                    body: "",
-                    response: body,
+                    body: Some(""),
+                    response: json_response(body),
                 }]
             });
             let kas = KasConfig::discover(&origin, "fixture-token").unwrap();
@@ -386,8 +320,8 @@ mod tests {
             vec![Exchange {
                 request_line: "GET /.well-known/opentdf-configuration HTTP/1.1",
                 authorization: None,
-                body: "",
-                response: json!({"platform_issuer": format!("{origin}/elsewhere")}),
+                body: Some(""),
+                response: json_response(json!({"platform_issuer": format!("{origin}/elsewhere")})),
             }]
         });
         let result = KasConfig::discover_with_client_credentials(
@@ -429,8 +363,8 @@ mod tests {
             let exchange = |body, kid| Exchange {
                 request_line: "POST /kas.AccessService/PublicKey HTTP/1.1",
                 authorization: Some("Bearer fixture-token".into()),
-                body,
-                response: json!({"kid": kid, "publicKey": public_key}),
+                body: Some(body),
+                response: json_response(json!({"kid": kid, "publicKey": public_key})),
             };
             let pinned_request = r#"{"algorithm":"ec:secp256r1","kid":"pinned"}"#;
             vec![
@@ -462,11 +396,11 @@ mod tests {
             vec![Exchange {
                 request_line: "GET /issuer/.well-known/openid-configuration HTTP/1.1",
                 authorization: None,
-                body: "",
-                response: json!({
+                body: Some(""),
+                response: json_response(json!({
                     "issuer": format!("{origin}/issuer"),
                     "token_endpoint": "https://another-origin.example/token"
-                }),
+                })),
             }]
         });
         let auth = Authorization::client_credentials(
@@ -484,8 +418,119 @@ mod tests {
         server.join().unwrap();
     }
 
+    fn oauth_exchange(response: Vec<u8>) -> (Authorization, std::thread::JoinHandle<()>) {
+        let (origin, server) = serve(|origin| {
+            vec![
+                Exchange {
+                    request_line: "GET /issuer/.well-known/openid-configuration HTTP/1.1",
+                    authorization: None,
+                    body: Some(""),
+                    response: json_response(json!({
+                        "issuer": format!("{origin}/issuer"),
+                        "token_endpoint": format!("{origin}/issuer/token")
+                    })),
+                },
+                Exchange {
+                    request_line: "POST /issuer/token HTTP/1.1",
+                    authorization: Some(format!(
+                        "Basic {}",
+                        STANDARD.encode(b"fixture-id:fixture-secret")
+                    )),
+                    body: Some("grant_type=client_credentials"),
+                    response,
+                },
+            ]
+        });
+        let auth = Authorization::client_credentials(
+            &format!("{origin}/issuer"),
+            "fixture-id",
+            "fixture-secret",
+        )
+        .unwrap();
+        (auth, server)
+    }
+
     #[test]
-    fn oauth_reuses_a_token_and_fetches_a_new_one_when_it_expires() {
+    fn oauth_never_forwards_client_credentials_to_a_redirect() {
+        let trap = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        trap.set_nonblocking(true).unwrap();
+        let headers = format!("Location: http://{}/trap\r\n", trap.local_addr().unwrap());
+        let (auth, server) = oauth_exchange(response("307 Temporary Redirect", &headers, "", None));
+        assert!(matches!(
+            auth.header(&http_agent()),
+            Err(Error::Authentication)
+        ));
+        server.join().unwrap();
+        assert_eq!(
+            trap.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn oauth_rejects_malformed_and_unusable_token_responses() {
+        let valid = r#"{"access_token":"fixture-token","token_type":"Bearer","expires_in":120}"#;
+        let oversized = format!(
+            "{valid}{}",
+            " ".repeat(MAX_RESPONSE as usize + 1 - valid.len())
+        );
+        for (body, content_length) in [
+            (r#"["fixture-token","Bearer",120]"#, None),
+            (
+                r#"{"access_token":"fixture-token","access_token":"duplicate","token_type":"Bearer"}"#,
+                None,
+            ),
+            (r#"{"access_token":"","token_type":"Bearer"}"#, None),
+            (
+                r#"{"access_token":"invalid space","token_type":"Bearer"}"#,
+                None,
+            ),
+            (
+                r#"{"access_token":"fixture-token","token_type":"Basic"}"#,
+                None,
+            ),
+            (
+                r#"{"access_token":"fixture-token","token_type":"Bearer","expires_in":0}"#,
+                None,
+            ),
+            (
+                r#"{"access_token":"fixture-token","token_type":"Bearer","expires_in":-1}"#,
+                None,
+            ),
+            (
+                r#"{"access_token":"fixture-token","token_type":"Bearer","expires_in":"120"}"#,
+                None,
+            ),
+            (
+                r#"{"access_token":"fixture-token","token_type":"Bearer","expires_in":null}"#,
+                None,
+            ),
+            (valid, Some(valid.len() + 7)),
+            (&oversized, None),
+        ] {
+            let (auth, server) = oauth_exchange(response("200 OK", "", body, content_length));
+            assert!(matches!(
+                auth.header(&http_agent()),
+                Err(Error::Authentication)
+            ));
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn oauth_accepts_a_valid_response_at_the_body_limit() {
+        let valid = r#"{"access_token":"fixture-token","token_type":"Bearer"}"#;
+        let body = format!("{valid}{}", " ".repeat(MAX_RESPONSE as usize - valid.len()));
+        let (auth, server) = oauth_exchange(response("200 OK", "", &body, None));
+        assert_eq!(
+            auth.header(&http_agent()).unwrap().as_str(),
+            "Bearer fixture-token"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn oauth_reuses_a_token_then_retries_after_refresh_failure() {
         let (origin, server) = serve(|origin| {
             let token = |access_token| Exchange {
                 request_line: "POST /issuer/token HTTP/1.1",
@@ -493,25 +538,29 @@ mod tests {
                     "Basic {}",
                     STANDARD.encode(b"client%3Aid:fixture+%2B+secret")
                 )),
-                body: "grant_type=client_credentials",
-                response: json!({
+                body: Some("grant_type=client_credentials"),
+                response: json_response(json!({
                     "access_token": access_token,
                     "token_type": "Bearer",
                     "expires_in": 120
-                }),
+                })),
             };
             vec![
                 Exchange {
                     request_line: "GET /issuer/.well-known/openid-configuration HTTP/1.1",
                     authorization: None,
-                    body: "",
-                    response: json!({
+                    body: Some(""),
+                    response: json_response(json!({
                         "issuer": format!("{origin}/issuer"),
                         "token_endpoint": format!("{origin}/issuer/token"),
                         "token_endpoint_auth_methods_supported": ["client_secret_basic"]
-                    }),
+                    })),
                 },
                 token("first-token"),
+                Exchange {
+                    response: response("503 Service Unavailable", "", "", None),
+                    ..token("unavailable")
+                },
                 token("second-token"),
             ]
         });
@@ -540,6 +589,10 @@ mod tests {
             .as_mut()
             .unwrap()
             .refresh_at = Instant::now();
+        assert!(matches!(
+            client.authorization(&agent),
+            Err(Error::Authentication)
+        ));
         assert_eq!(
             client.authorization(&agent).unwrap().as_str(),
             "Bearer second-token"

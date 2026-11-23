@@ -78,8 +78,22 @@ fn main() -> Result<(), Box<dyn Error>> {
                 return Err("recovered metadata differs from expected metadata".into());
             }
         }
-        ("create-assertions" | "create-spec-assertions", [private]) => {
+        (
+            "create-assertions"
+            | "create-spec-assertions"
+            | "create-composed-p256"
+            | "create-spec-composed-p256",
+            [private, settings @ ..],
+        ) => {
             let private = fs::read(private)?;
+            let (metadata, attributes) = match (command.ends_with("composed-p256"), settings) {
+                (false, []) => (None, vec![env::var("OTDF_ATTRIBUTE")?]),
+                (true, [metadata, attributes @ ..]) if !attributes.is_empty() => {
+                    (Some(fs::read_to_string(metadata)?), attributes.to_vec())
+                }
+                _ => return Err("invalid signing, metadata or attribute arguments".into()),
+            };
+            let attributes: Vec<_> = attributes.iter().map(String::as_str).collect();
             let statement = |value| AssertionStatement {
                 format: "text/plain",
                 schema: "urn:opentdf:test:assertion",
@@ -90,9 +104,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 output,
                 &kas,
                 TdfOptions {
-                    attributes: &[&env::var("OTDF_ATTRIBUTE")?],
-                    metadata: None,
-                    profile: if command == "create-spec-assertions" {
+                    attributes: &attributes,
+                    metadata: metadata.as_deref(),
+                    profile: if command.starts_with("create-spec-") {
                         TdfProfile::Spec
                     } else {
                         TdfProfile::Java
@@ -118,9 +132,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 ],
             )?;
         }
-        ("open-assertions", [public]) => {
+        ("open-assertions", [public]) | ("open-composed-p256", [public, _]) => {
             let public = fs::read(public)?;
-            open_tdf_with_assertions(
+            let metadata = open_tdf_with_assertions(
                 input,
                 output,
                 &kas,
@@ -129,6 +143,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                     rs256_keys: &[("publisher", &public)],
                 },
             )?;
+            if let [_, expected] = extra
+                && metadata.as_deref() != Some(fs::read_to_string(expected)?.as_str())
+            {
+                return Err("recovered metadata differs from expected metadata".into());
+            }
         }
         _ => return Err("invalid command or arguments".into()),
     }

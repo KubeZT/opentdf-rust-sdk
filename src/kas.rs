@@ -13,13 +13,23 @@ use openssl::{
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use ureq::{Agent, http::Uri};
+use ureq::{
+    Agent, Body,
+    http::{Response, Uri},
+};
 use zeroize::Zeroizing;
 
 mod auth;
 mod ec;
 
+#[cfg(test)]
+mod test_server;
+#[cfg(test)]
+mod transport_tests;
+
 use auth::{Authorization, discover_platform};
+
+const MAX_RESPONSE: u64 = 128 * 1024;
 
 /// Algorithm for KAS key wrapping and the rewrap session key.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -151,24 +161,17 @@ impl KasConfig {
                 struct ConnectError {
                     code: String,
                 }
-                let error = response
-                    .body_mut()
-                    .with_config()
-                    .limit(4096)
-                    .read_json::<ConnectError>();
+                let error = read_json_object::<ConnectError>(&mut response, 4096);
                 return match error {
-                    Ok(error) if error.code == "permission_denied" => Err(Error::PermissionDenied),
+                    Some(error) if error.code == "permission_denied" => {
+                        Err(Error::PermissionDenied)
+                    }
                     _ => Err(Error::Kas("unexpected HTTP 403")),
                 };
             }
             _ => return Err(Error::Kas("unexpected HTTP status")),
         }
-        response
-            .body_mut()
-            .with_config()
-            .limit(64 * 1024)
-            .read_json()
-            .map_err(|_| Error::Kas("invalid response"))
+        read_json_object(&mut response, MAX_RESPONSE).ok_or(Error::Kas("invalid response"))
     }
 
     pub(crate) fn wrap(&self, dek: &[u8; 32]) -> Result<WrappedKey, Error> {
@@ -316,6 +319,19 @@ fn unwrap_rsa_key(session: &PKey<Private>, wrapped: &[u8]) -> Result<Zeroizing<[
     let mut key = Zeroizing::new([0; 32]);
     key.copy_from_slice(&decoded[..32]);
     Ok(key)
+}
+
+fn read_json_object<T: DeserializeOwned>(response: &mut Response<Body>, limit: u64) -> Option<T> {
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(limit)
+        .read_to_vec()
+        .ok()?;
+    if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn http_agent() -> Agent {
