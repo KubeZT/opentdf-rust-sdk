@@ -6,7 +6,7 @@ use openssl::{
     pkey::PKey,
     rand::rand_bytes,
     sign::Signer,
-    symm::{Cipher, decrypt_aead, encrypt_aead},
+    symm::{Cipher, Crypter, Mode, decrypt_aead, encrypt_aead},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -36,7 +36,8 @@ const PAYLOAD: &str = "0.payload";
 const PROFILE_VERSION: &str = "4.3.0";
 const MIB: usize = 1024 * 1024;
 const SEGMENT_SIZE: usize = 2 * MIB;
-const MAX_SEGMENT_SIZE: usize = 64 * MIB;
+const IO_CHUNK_SIZE: usize = MIB;
+const MAX_SEGMENT_SIZE: usize = ((1_u64 << 36) - 32) as usize;
 const MAX_DATA_SEGMENTS: usize = 32768;
 const MAX_SEGMENTS: usize = MAX_DATA_SEGMENTS + 1;
 const MAX_PLAINTEXT: u64 = MAX_SEGMENT_SIZE as u64 * MAX_DATA_SEGMENTS as u64;
@@ -44,7 +45,7 @@ const MAX_MANIFEST: u64 = 4 * MIB as u64;
 const IV_SIZE: usize = 12;
 const TAG_SIZE: usize = 16;
 const OVERHEAD: usize = IV_SIZE + TAG_SIZE;
-const MAX_PAYLOAD: u64 = MAX_PLAINTEXT + MAX_SEGMENTS as u64 * OVERHEAD as u64;
+const MAX_PAYLOAD: u64 = MAX_SEGMENTS as u64 * (MAX_SEGMENT_SIZE + OVERHEAD) as u64;
 const ZIP_OVERHEAD_LIMIT: u64 = 64 * 1024;
 const MAX_ARCHIVE: u64 = MAX_PAYLOAD + MAX_MANIFEST + ZIP_OVERHEAD_LIMIT;
 const ZIP32_LIMIT: u64 = u32::MAX as u64;
@@ -228,7 +229,7 @@ fn present_string<'de, D: serde::Deserializer<'de>>(
 }
 
 /// Encrypts a file for one attribute and writes a Java-compatible ZIP TDF.
-/// The input must be a regular file of up to 2 TiB. The destination must not exist.
+/// The input must be a regular file. The destination must not exist.
 pub fn create_tdf(
     input: impl AsRef<Path>,
     output: impl AsRef<Path>,
@@ -239,7 +240,7 @@ pub fn create_tdf(
 }
 
 /// Encrypts a file for one attribute and writes a ZIP TDF in the selected profile.
-/// The input must be a regular file of up to 2 TiB. The destination must not exist.
+/// The input must be a regular file. The destination must not exist.
 pub fn create_tdf_with_profile(
     input: impl AsRef<Path>,
     output: impl AsRef<Path>,
@@ -259,7 +260,7 @@ pub fn create_tdf_with_profile(
     )
 }
 
-/// Encrypts a regular file of up to 2 TiB under one KAS grant with the given policy.
+/// Encrypts a regular file under one KAS grant with the given policy.
 /// The destination must not exist.
 pub fn create_tdf_with_options(
     input: impl AsRef<Path>,
@@ -479,29 +480,32 @@ fn write_archive(
     zip.start_file(PAYLOAD, options.large_file(payload_len >= ZIP32_LIMIT))
         .map_err(zip_error)?;
 
-    let mut plaintext = Zeroizing::new(vec![0; default_segment_size]);
+    let mut plaintext = Zeroizing::new(vec![0; IO_CHUNK_SIZE]);
+    let cipher = Cipher::aes_256_gcm();
+    let mut ciphertext = vec![0; IO_CHUNK_SIZE + cipher.block_size()];
     let mut segments = Vec::new();
     let mut aggregate = Vec::new();
     let mut remaining = input_len;
     for index in 1..=segment_count {
         let segment_size = remaining.min(default_segment_size as u64) as usize;
-        let segment = &mut plaintext[..segment_size];
-        input.read_exact(segment)?;
         remaining -= segment_size as u64;
         // Each envelope uses a fresh DEK. Match Java's per-key invocation sequence.
         let mut iv = [0; IV_SIZE];
         iv[4..].copy_from_slice(&index.to_be_bytes());
         let mut tag = [0; TAG_SIZE];
-        let ciphertext = encrypt_aead(
-            Cipher::aes_256_gcm(),
-            dek,
-            Some(&iv),
-            &[],
-            segment,
-            &mut tag,
-        )?;
+        let mut encryptor = Crypter::new(cipher, Mode::Encrypt, dek, Some(&iv))?;
         zip.write_all(&iv)?;
-        zip.write_all(&ciphertext)?;
+        let mut unread = segment_size;
+        while unread > 0 {
+            let amount = unread.min(IO_CHUNK_SIZE);
+            input.read_exact(&mut plaintext[..amount])?;
+            let written = encryptor.update(&plaintext[..amount], &mut ciphertext)?;
+            zip.write_all(&ciphertext[..written])?;
+            unread -= amount;
+        }
+        let written = encryptor.finalize(&mut ciphertext)?;
+        zip.write_all(&ciphertext[..written])?;
+        encryptor.get_tag(&mut tag)?;
         zip.write_all(&tag)?;
         aggregate.extend_from_slice(&tag);
         segments.push(Segment {
@@ -559,7 +563,9 @@ fn write_archive(
 
 fn writer_segment_size(input_len: u64) -> usize {
     let mebibytes = input_len.div_ceil(MAX_DATA_SEGMENTS as u64 * MIB as u64);
-    SEGMENT_SIZE.max(mebibytes as usize * MIB)
+    SEGMENT_SIZE
+        .max(mebibytes as usize * MIB)
+        .min(MAX_SEGMENT_SIZE)
 }
 
 fn writer_segment_count(input_len: u64, segment_size: usize, profile: TdfProfile) -> u64 {
@@ -831,9 +837,6 @@ fn read_manifest(archive: &mut ZipArchive<File>) -> Result<(TdfProfile, Manifest
         }
         decode_fixed(&segment.hash, TAG_SIZE)?;
         total += size as u64;
-        if total > MAX_PLAINTEXT {
-            return Err(Error::Limit("plaintext size"));
-        }
     }
     let expected_size = total + info.segments.len() as u64 * OVERHEAD as u64;
     Ok((profile, manifest, expected_size))
@@ -924,27 +927,38 @@ fn decrypt_payload(
     metadata_iv: Option<&[u8]>,
     tags: &[u8],
 ) -> Result<(), Error> {
-    let mut segment_data = vec![0; info.encrypted_segment_size_default];
+    let cipher = Cipher::aes_256_gcm();
+    let mut ciphertext = vec![0; IO_CHUNK_SIZE];
+    let mut plaintext = Zeroizing::new(vec![0; IO_CHUNK_SIZE + cipher.block_size()]);
     for (segment, tag) in info.segments.iter().zip(tags.as_chunks::<TAG_SIZE>().0) {
         let size = segment
             .encrypted_segment_size
             .unwrap_or(info.encrypted_segment_size_default);
-        let data = &mut segment_data[..size];
-        payload.read_exact(data)?;
-        let (iv, encrypted) = data.split_at(IV_SIZE);
+        let mut iv = [0; IV_SIZE];
+        payload.read_exact(&mut iv)?;
         // Both fields use the same key, so a payload segment must never double as metadata.
-        if metadata_iv == Some(iv) {
+        if metadata_iv == Some(iv.as_slice()) {
             return Err(Error::Invalid("metadata IV matches a payload IV"));
         }
-        let (ciphertext, stored_tag) = encrypted.split_at(encrypted.len() - TAG_SIZE);
-        if !memcmp::eq(tag, stored_tag) {
+        let mut decryptor = Crypter::new(cipher, Mode::Decrypt, dek, Some(&iv))?;
+        decryptor.set_tag(tag)?;
+        let mut unread = size - OVERHEAD;
+        while unread > 0 {
+            let amount = unread.min(IO_CHUNK_SIZE);
+            payload.read_exact(&mut ciphertext[..amount])?;
+            let written = decryptor.update(&ciphertext[..amount], &mut plaintext)?;
+            output.write_all(&plaintext[..written])?;
+            unread -= amount;
+        }
+        let mut stored_tag = [0; TAG_SIZE];
+        payload.read_exact(&mut stored_tag)?;
+        if !memcmp::eq(tag, &stored_tag) {
             return Err(Error::Invalid("segment hash mismatch"));
         }
-        let plaintext = Zeroizing::new(
-            decrypt_aead(Cipher::aes_256_gcm(), dek, Some(iv), &[], ciphertext, tag)
-                .map_err(|_| Error::Invalid("segment authentication failed"))?,
-        );
-        output.write_all(&plaintext)?;
+        let written = decryptor
+            .finalize(&mut plaintext)
+            .map_err(|_| Error::Invalid("segment authentication failed"))?;
+        output.write_all(&plaintext[..written])?;
     }
     require_eof(&mut payload, "trailing payload bytes")
 }
@@ -1288,6 +1302,68 @@ mod tests {
     }
 
     #[test]
+    fn payload_encryption_and_decryption_use_bounded_io() {
+        struct Bounded<T>(T);
+        impl<T: Read> Read for Bounded<T> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                assert!(buffer.len() <= MIB, "payload read exceeds 1 MiB");
+                self.0.read(buffer)
+            }
+        }
+        impl<T: Write> Write for Bounded<T> {
+            fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+                assert!(buffer.len() <= MIB + 16, "payload write exceeds 1 MiB");
+                self.0.write(buffer)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.0.flush()
+            }
+        }
+        for profile in [TdfProfile::Java, TdfProfile::Spec] {
+            let plaintext = vec![42; 3 * MIB + 17];
+            let mut archive = NamedTempFile::new().unwrap();
+            write_test_archive(
+                &mut Bounded(plaintext.as_slice()),
+                plaintext.len() as u64,
+                archive.as_file_mut(),
+                profile,
+                &[],
+            )
+            .unwrap();
+            let mut archive = open_archive(archive.reopen().unwrap()).unwrap();
+            let (_, manifest, _) = read_manifest(&mut archive).unwrap();
+            let info = &manifest.encryption_information.integrity_information;
+            let tags = authenticate_payload_tags(KEY, info).unwrap();
+            let payload = archive_entry(&mut archive, PAYLOAD, MAX_PAYLOAD).unwrap();
+            let mut recovered = Vec::new();
+            decrypt_payload(
+                Bounded(payload),
+                &mut Bounded(&mut recovered),
+                KEY,
+                info,
+                None,
+                &tags,
+            )
+            .unwrap();
+            assert_eq!(recovered, plaintext);
+        }
+    }
+
+    #[test]
+    fn accepts_payloads_beyond_two_tib_before_kas_access() {
+        let input = NamedTempFile::new().unwrap();
+        input.as_file().set_len((2_u64 << 40) + 1).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("sealed");
+        let kas = KasConfig::new("http://127.0.0.1:1", "unused-token").unwrap();
+        assert!(matches!(
+            create_tdf(input.path(), &output, &kas, ATTRIBUTE),
+            Err(Error::Kas("transport error"))
+        ));
+        assert!(!output.exists());
+    }
+
+    #[test]
     fn changes_segment_width_at_every_adaptive_boundary() {
         for width in 2..=MAX_SEGMENT_SIZE / MIB {
             let segment_size = width * MIB;
@@ -1304,7 +1380,10 @@ mod tests {
                 );
             }
             if boundary < MAX_PLAINTEXT {
-                assert_eq!(writer_segment_size(boundary + 1), segment_size + MIB);
+                assert_eq!(
+                    writer_segment_size(boundary + 1),
+                    (segment_size + MIB).min(MAX_SEGMENT_SIZE)
+                );
             }
         }
     }
@@ -1385,7 +1464,7 @@ mod tests {
 
     fn rewrite_spec_fixture(
         payload_name: &str,
-        edit_manifest: impl FnOnce(&mut serde_json::Value, &[u8]),
+        edit_manifest: impl FnOnce(&mut serde_json::Value, &mut [u8]),
     ) -> NamedTempFile {
         let source = test_profile_archive(b"payload", TdfProfile::Spec);
         let mut source = open_archive(source.reopen().unwrap()).unwrap();
@@ -1398,7 +1477,7 @@ mod tests {
             .unwrap()
             .read_to_end(&mut payload)
             .unwrap();
-        edit_manifest(&mut manifest, &payload);
+        edit_manifest(&mut manifest, &mut payload);
         let mut output = NamedTempFile::new().unwrap();
         let mut zip = ZipWriter::new(output.as_file_mut());
         zip.start_file(payload_name, SimpleFileOptions::default())
@@ -1551,7 +1630,7 @@ mod tests {
     fn rejects_metadata_using_a_payload_nonce() {
         let fixture = rewrite_spec_fixture(PAYLOAD, |manifest, payload| {
             let envelope = EncryptedMetadata {
-                ciphertext: STANDARD.encode(payload),
+                ciphertext: STANDARD.encode(&*payload),
                 iv: STANDARD.encode(&payload[..IV_SIZE]),
             };
             manifest["encryptionInformation"]["keyAccess"][0]["encryptedMetadata"] = STANDARD
@@ -1615,7 +1694,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_total_uses_the_full_plaintext_limit() {
+    fn manifest_total_supports_all_admitted_segments() {
         let segment_count = (MAX_PLAINTEXT / MAX_SEGMENT_SIZE as u64) as usize;
         for extra_byte in [false, true] {
             let fixture = rewrite_spec_fixture(PAYLOAD, |manifest, _| {
@@ -1635,14 +1714,12 @@ mod tests {
             });
             let mut archive = open_archive(fixture.reopen().unwrap()).unwrap();
             let result = read_manifest(&mut archive);
-            if extra_byte {
-                assert!(matches!(result, Err(Error::Limit("plaintext size"))));
-            } else {
-                assert_eq!(
-                    result.unwrap().2,
-                    MAX_PLAINTEXT + segment_count as u64 * OVERHEAD as u64
-                );
-            }
+            assert_eq!(
+                result.unwrap().2,
+                MAX_PLAINTEXT
+                    + segment_count as u64 * OVERHEAD as u64
+                    + if extra_byte { 1 + OVERHEAD as u64 } else { 0 }
+            );
         }
     }
 
@@ -1757,8 +1834,8 @@ mod tests {
             let spec_count = writer_segment_count(length, width, TdfProfile::Spec);
             let java_count = writer_segment_count(length, width, TdfProfile::Java);
             prop_assert!((SEGMENT_SIZE..=MAX_SEGMENT_SIZE).contains(&width));
-            prop_assert!(width.is_multiple_of(MIB));
-            prop_assert!(width == SEGMENT_SIZE || (width - MIB) as u64 * (MAX_DATA_SEGMENTS as u64) < length);
+            prop_assert!(width == MAX_SEGMENT_SIZE || width.is_multiple_of(MIB));
+            prop_assert!(width == SEGMENT_SIZE || width == MAX_SEGMENT_SIZE || (width - MIB) as u64 * (MAX_DATA_SEGMENTS as u64) < length);
             prop_assert!((1..=MAX_DATA_SEGMENTS as u64).contains(&spec_count));
             prop_assert!((1..=MAX_SEGMENTS as u64).contains(&java_count));
             prop_assert!((spec_count - 1) * (width as u64) < length || length == 0);
@@ -1778,28 +1855,30 @@ mod tests {
     }
 
     #[test]
-    fn rejects_wrong_key_and_ciphertext_tampering_before_output() {
+    fn rejects_wrong_key_and_never_publishes_tampered_plaintext() {
         let fixture = test_archive(b"classified by policy");
         let mut archive = open_archive(fixture.reopen().unwrap()).unwrap();
         let (_, manifest, _) = read_manifest(&mut archive).unwrap();
         let integrity = manifest.encryption_information.integrity_information;
-        let mut ciphertext = Vec::new();
-        archive_entry(&mut archive, PAYLOAD, MAX_PAYLOAD)
-            .unwrap()
-            .read_to_end(&mut ciphertext)
-            .unwrap();
-        let mut output = Vec::new();
         assert!(matches!(
             authenticate_payload_tags(&[8; 32], &integrity),
             Err(Error::Invalid("root signature mismatch"))
         ));
-        ciphertext[IV_SIZE] ^= 1;
-        let tags = authenticate_payload_tags(KEY, &integrity).unwrap();
+        let tampered = rewrite_spec_fixture(PAYLOAD, |_, payload| payload[IV_SIZE] ^= 1);
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("opened");
         assert!(matches!(
-            decrypt_payload(&ciphertext[..], &mut output, KEY, &integrity, None, &tags),
+            open_tdf_with_rewrap(
+                tampered.path(),
+                &output,
+                KAS,
+                AssertionVerification::default(),
+                |_, _| Ok(Zeroizing::new(*KEY)),
+            ),
             Err(Error::Invalid("segment authentication failed"))
         ));
-        assert!(output.is_empty());
+        assert!(!output.exists());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 
     #[test]

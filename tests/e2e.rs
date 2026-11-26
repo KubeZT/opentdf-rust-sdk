@@ -7,6 +7,12 @@ fn packaged_sdk_interoperability() {
 }
 
 #[test]
+#[ignore = "builds both SDK packages and starts a loopback crypto transport"]
+fn packaged_sdk_local_wrapping_keys() {
+    run_harness("local_key.py", false);
+}
+
+#[test]
 #[ignore = "starts isolated OpenTDF sites"]
 fn packaged_sdk_federation() {
     run_harness("federation.py", false);

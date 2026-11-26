@@ -23,6 +23,8 @@ Run `make test-conformance` for the shared offline corpus. See the
 | `make test-e2e` | Downstream SDK consumers, Java and Go interoperability, combined features, a local KAS, and bounded file streaming. |
 | `make test-federation` | Two independent sites, wrong wrapping keys, and authorized reads after the producer goes offline. |
 | `make test-large` | Peak RSS, late failures, and opt-in ZIP64 and 256 GiB round trips. |
+| `make test-local-key` | Packaged Rust/Python per-bundle public keys, both profiles, and all eight writer/reader combinations through a loopback crypto transport. |
+| `make test-key-import` | The shared Python harness proves native password-key import and both SDKs decrypting both profiles after the producer is removed. |
 
 ## ZIP profiles
 
@@ -32,9 +34,10 @@ Run `make test-conformance` for the shared offline corpus. See the
 | Spec ZIP (explicit) | `manifest.json` | `payload.tdf_spec_version` | Raw digest bytes |
 
 The profiles cover one RSA-2048 or P-256 KAS grant, one or more policy attributes,
-optional encrypted UTF-8 metadata, and regular files. Writers start at 2 MiB per segment and adapt the segment
-size to the payload. The 64 MiB segment limit and the manifest segment
-budget give an effective capacity of 2 TiB. Both write `0.payload`. Spec ZIP readers
+optional encrypted UTF-8 metadata, and regular files. Writers start at 2 MiB per
+segment and adapt segment size while I/O stays in fixed 1 MiB buffers. Segment
+metadata stays bounded, and each GCM invocation is limited to 64 GiB minus 32
+bytes. The former 2 TiB payload cap has been removed. Both write `0.payload`. Spec ZIP readers
 also resolve safe, flat payload member names from the manifest. Go 0.35.0 writes the
 Java-compatible layout and can read both layouts with `0.payload`. Java
 0.19.1 expects the Java-compatible layout.

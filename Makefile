@@ -26,6 +26,14 @@ test-e2e:
 test-federation:
 	PYTHON="$(PYTHON)" PYTHON_SDK="$(PYTHON_SDK)" cargo test --locked --test e2e packaged_sdk_federation -- --ignored --nocapture
 
+.PHONY: test-local-key
+test-local-key:
+	PYTHON="$(PYTHON)" PYTHON_SDK="$(PYTHON_SDK)" cargo test --locked --test e2e packaged_sdk_local_wrapping_keys -- --ignored --nocapture
+
+.PHONY: test-key-import
+test-key-import:
+	RUST_SDK="$(CURDIR)" "$(PYTHON)" -m pytest -m e2e -s "$(PYTHON_SDK)/tests/interop/test_key_import.py"
+
 .PHONY: test-large
 test-large:
 	PYTHON="$(PYTHON)" PYTHON_SDK="$(PYTHON_SDK)" cargo test --locked --test e2e packaged_sdk_large_payloads -- --ignored --nocapture

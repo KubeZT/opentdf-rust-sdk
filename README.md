@@ -4,13 +4,15 @@ Rust library for the Trusted Data Format (TDF), a format for packaging
 encrypted data with its access policy.
 
 Reads and writes two ZIP profiles with a single RSA or P-256 KAS grant, policy
-attributes, and optional encrypted metadata. Payloads can reach 2 TiB
-within the 4 MiB manifest limit.
+attributes, and optional encrypted metadata.
 Supply a bearer token or configure OAuth client credentials for the KAS.
 Use regular input files and keep them unchanged while the SDK reads them.
-The SDK processes the payload in segments from 2 MiB to 64 MiB, uses ZIP64 for
-large archives, and publishes the completed output without replacing an
-existing destination.
+Payload I/O uses fixed 1 MiB buffers and ZIP64, with no application-level
+total-byte cap. Segment sizes adapt to keep at most 32,768 data segments in
+the 4 MiB manifest. Each segment obeys the AES-GCM data-length bound of
+64 GiB minus 32 bytes. These constraints imply a finite writer capacity of
+nearly 2 PiB, not buffers allocated for the payload. Completed output is
+published only after authentication without replacing an existing destination.
 
 ## Use it in a local crate
 
@@ -49,6 +51,12 @@ and rewrap sessions. Use `with_key_id(kid)?` to pin a wrapping key during
 creation. `KasConfig::discover(platform, token)` reads the
 configured platform's well-known document. It uses the advertised base
 KAS, or the co-hosted KAS when no base key is configured.
+
+For a transferable bundle key, use
+`KasConfig::from_public_key(origin, key_id, public_pem)` to encrypt with an
+explicit P-256 public key without contacting KAS. Register the matching private
+key with the receiving KAS before decrypting. This configuration grants no
+decryption access or publisher signing trust.
 
 For OAuth, use `KasConfig::from_client_credentials(kas, issuer, id, secret)`
 or `KasConfig::discover_with_client_credentials(platform, issuer, id, secret)`.

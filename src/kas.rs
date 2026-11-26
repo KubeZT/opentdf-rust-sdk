@@ -45,9 +45,10 @@ pub enum KasAlgorithm {
 pub struct KasConfig {
     endpoint: String,
     manifest_origin: Option<String>,
-    authorization: Authorization,
+    authorization: Option<Authorization>,
     key_algorithm: KasAlgorithm,
     key_id: Option<String>,
+    wrapping_key: Option<(String, String)>,
     agent: Agent,
 }
 
@@ -56,9 +57,21 @@ impl KasConfig {
     pub fn new(endpoint: &str, access_token: impl Into<String>) -> Result<Self, Error> {
         Self::configured(
             endpoint,
-            Authorization::bearer(access_token.into())?,
+            Some(Authorization::bearer(access_token.into())?),
             http_agent(),
         )
+    }
+
+    /// Encrypts with a supplied per-bundle P-256 public key without contacting KAS.
+    pub fn from_public_key(origin: &str, key_id: &str, public_key: &str) -> Result<Self, Error> {
+        if key_id.is_empty() {
+            return Err(Error::Configuration("KAS key ID must not be empty"));
+        }
+        ec::public_key(public_key)?;
+        let mut config = Self::configured(origin, None, http_agent())?;
+        config.key_algorithm = KasAlgorithm::P256;
+        config.wrapping_key = Some((key_id.to_owned(), public_key.to_owned()));
+        Ok(config)
     }
 
     /// Uses an explicit KAS endpoint and fetches a token from the configured OIDC issuer on demand.
@@ -70,7 +83,11 @@ impl KasConfig {
     ) -> Result<Self, Error> {
         Self::configured(
             endpoint,
-            Authorization::client_credentials(issuer, client_id, client_secret)?,
+            Some(Authorization::client_credentials(
+                issuer,
+                client_id,
+                client_secret,
+            )?),
             http_agent(),
         )
     }
@@ -80,7 +97,7 @@ impl KasConfig {
         let authorization = Authorization::bearer(access_token.into())?;
         let agent = http_agent();
         let endpoint = discover_platform(&agent, platform, None)?;
-        Self::configured(&endpoint, authorization, agent)
+        Self::configured(&endpoint, Some(authorization), agent)
     }
 
     /// Discovers the KAS from a trusted platform and checks its issuer against the configured issuer.
@@ -95,12 +112,12 @@ impl KasConfig {
         let authorization = Authorization::client_credentials(issuer, client_id, client_secret)?;
         let agent = http_agent();
         let endpoint = discover_platform(&agent, platform, Some(issuer))?;
-        Self::configured(&endpoint, authorization, agent)
+        Self::configured(&endpoint, Some(authorization), agent)
     }
 
     fn configured(
         endpoint: &str,
-        authorization: Authorization,
+        authorization: Option<Authorization>,
         agent: Agent,
     ) -> Result<Self, Error> {
         Ok(Self {
@@ -109,6 +126,7 @@ impl KasConfig {
             authorization,
             key_algorithm: KasAlgorithm::default(),
             key_id: None,
+            wrapping_key: None,
             agent,
         })
     }
@@ -145,7 +163,13 @@ impl KasConfig {
     }
 
     fn request<T: DeserializeOwned>(&self, method: &str, body: impl Serialize) -> Result<T, Error> {
-        let authorization = self.authorization.header(&self.agent)?;
+        let authorization = self
+            .authorization
+            .as_ref()
+            .ok_or(Error::Configuration(
+                "KAS credentials are required for this operation",
+            ))?
+            .header(&self.agent)?;
         let mut response = self
             .agent
             .post(format!("{}/kas.AccessService/{method}", self.endpoint))
@@ -190,7 +214,13 @@ impl KasConfig {
         if let Some(key_id) = &self.key_id {
             request["kid"] = json!(key_id);
         }
-        let response: PublicKeyResponse = self.request("PublicKey", request)?;
+        let response: PublicKeyResponse = match &self.wrapping_key {
+            Some((kid, public_key)) => PublicKeyResponse {
+                kid: kid.clone(),
+                public_key: public_key.clone(),
+            },
+            None => self.request("PublicKey", request)?,
+        };
         if response.kid.is_empty() {
             return Err(Error::Kas("expected a KAS key ID"));
         }
@@ -405,6 +435,65 @@ mod tests {
 
     const ENDPOINT: &str = "http://127.0.0.1:3000";
     const TOKEN: &str = "fixture-secret";
+
+    #[test]
+    fn explicit_bundle_public_key_wraps_without_producer_access() {
+        let private = ec::keypair().unwrap();
+        let public = String::from_utf8(private.public_key_to_pem().unwrap()).unwrap();
+        let kas =
+            KasConfig::from_public_key("https://producer.invalid", "bundle-key", &public).unwrap();
+        assert_eq!(kas.manifest_origin(), "https://producer.invalid");
+        let wrapped = kas.wrap(&[7; 32]).unwrap();
+        assert_eq!(wrapped.kid, "bundle-key");
+        let ephemeral = ec::public_key(wrapped.ephemeral_public_key.as_deref().unwrap()).unwrap();
+        let ciphertext = STANDARD.decode(&wrapped.ciphertext).unwrap();
+        assert_eq!(
+            *ec::unwrap(&private, &ephemeral, &ciphertext).unwrap(),
+            [7; 32]
+        );
+        assert!(
+            kas.with_key_id("different-key")
+                .unwrap()
+                .wrap(&[7; 32])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn explicit_bundle_key_rejects_invalid_material() {
+        let private = ec::keypair().unwrap();
+        let public = String::from_utf8(private.public_key_to_pem().unwrap()).unwrap();
+        assert!(KasConfig::from_public_key("https://producer.invalid", "", &public).is_err());
+        let other = openssl::ec::EcKey::generate(
+            &openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::SECP384R1).unwrap(),
+        )
+        .unwrap();
+        for pem in [
+            "invalid".to_owned(),
+            String::from_utf8(private.private_key_to_pem_pkcs8().unwrap()).unwrap(),
+            String::from_utf8(
+                PKey::from_ec_key(other)
+                    .unwrap()
+                    .public_key_to_pem()
+                    .unwrap(),
+            )
+            .unwrap(),
+            String::from_utf8(
+                PKey::from_rsa(Rsa::generate(2048).unwrap())
+                    .unwrap()
+                    .public_key_to_pem()
+                    .unwrap(),
+            )
+            .unwrap(),
+        ] {
+            assert!(
+                KasConfig::from_public_key("https://producer.invalid", "bundle-key", &pem).is_err()
+            );
+        }
+        assert!(
+            KasConfig::from_public_key("http://producer.invalid", "bundle-key", &public).is_err()
+        );
+    }
 
     #[test]
     fn manifest_origin_can_differ_from_the_transport_endpoint() {

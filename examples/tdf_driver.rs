@@ -157,6 +157,11 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn kas_config() -> Result<KasConfig, Box<dyn Error>> {
     let mode = env::var("OTDF_TEST_AUTH_MODE").unwrap_or_default();
     let kas = match mode.as_str() {
+        "public-key" => KasConfig::from_public_key(
+            &env::var("OTDF_KAS_URL")?,
+            &env::var("OTDF_TEST_KAS_EC_KEY_ID")?,
+            &fs::read_to_string(env::var("OTDF_KAS_PUBLIC_KEY_FILE")?)?,
+        )?,
         "" | "bearer" => {
             KasConfig::new(&env::var("OTDF_KAS_URL")?, env::var("OTDF_ACCESS_TOKEN")?)?
         }
